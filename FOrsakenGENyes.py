@@ -13,6 +13,7 @@ import pydirectinput
 import win32api
 import win32con
 import keyboard
+import mss
 
 pyautogui.FAILSAFE = False
 pydirectinput.FAILSAFE = False
@@ -23,6 +24,15 @@ sys.setrecursionlimit(10000)
 # --- FILES ---
 BBOX_FILE = "saved_bbox.txt"
 SIZE_FILE = "saved_size.txt"
+
+# --- FAST & THREAD-SAFE SCREENSHOT FUNCTION ---
+def take_screenshot(x, y, w, h):
+    with mss.mss() as sct:
+        monitor = {"top": y, "left": x, "width": w, "height": h}
+        sct_img = sct.grab(monitor)
+        # Convert to BGR (mss captures BGRA)
+        img = np.array(sct_img)[:, :, :3]
+        return img
 
 # --- MOVEMENT (BALANCED) ---
 def smooth_move(target_x, target_y):
@@ -80,7 +90,7 @@ class FlowSolver:
                 if 0 <= nr < rows and 0 <= nc < cols: yield nr, nc
 
         def get_paths(curr, end, visited):
-            if time.time() - start_time > 2.5:
+            if time.time() - start_time > 3.0:
                 return
             if curr == end:
                 yield list(visited)
@@ -92,7 +102,7 @@ class FlowSolver:
                     visited.remove((nr, nc))
 
         def dfs(color_idx):
-            if time.time() - start_time > 2.5:
+            if time.time() - start_time > 3.0:
                 raise TimeoutError
 
             if color_idx == len(colors): 
@@ -186,7 +196,7 @@ class ScreenSelector:
 class BotApp(ctk.CTk):
     def __init__(self):
         super().__init__()
-        self.title("generator solver 3000")
+        self.title("Flow Free Auto-Solver")
         self.geometry("450x700")
         
         ctk.set_appearance_mode("dark")
@@ -196,7 +206,7 @@ class BotApp(ctk.CTk):
         self.grid_size = 6
         self.saved_bbox = None
 
-        self.title_label = ctk.CTkLabel(self, text="generator solver 3000", font=("Arial", 22, "bold"))
+        self.title_label = ctk.CTkLabel(self, text="Flow Free Generator Bot", font=("Arial", 22, "bold"))
         self.title_label.pack(pady=(20, 10))
 
         self.status_frame = ctk.CTkFrame(self, fg_color="transparent")
@@ -297,18 +307,9 @@ class BotApp(ctk.CTk):
 
                 if self.is_puzzle_visible():
                     self.log("Puzzle found. Starting solve.")
-                    self.is_running = True
-                    self.set_status("Solving...", "#55ff55")
-                    
-                    success = self._run_solve()
-                    
-                    self.is_running = False
-                    self.set_status("Scanning...", "#ffaa00")
-                    
-                    if success:
-                        time.sleep(1.5) 
-                    else:
-                        time.sleep(1.0) 
+                    self.solve_current()
+                    # The solve_current will handle the threading and watchdog
+                    time.sleep(4.0) # Wait for the solve to finish before scanning again
                 else:
                     time.sleep(0.5)
         except Exception as e:
@@ -323,8 +324,7 @@ class BotApp(ctk.CTk):
         if w <= 0 or h <= 0:
             return False
         try:
-            screenshot = pyautogui.screenshot(region=(x + w//2, y + h//2, 10, 10))
-            img = np.array(screenshot)
+            img = take_screenshot(x + w//2, y + h//2, 10, 10)
             return np.mean(img) < 50
         except:
             return False
@@ -337,14 +337,24 @@ class BotApp(ctk.CTk):
             self.log("Error: saved area is empty. Select the puzzle again.")
             return
         if self.is_running: return
+        
         self.is_running = True
         self.set_status("Solving...", "#55ff55")
+        
+        # --- WATCHDOG TIMER ---
+        # If the thread hangs for some reason, this resets the bot after 20 seconds
+        def reset_flag():
+            if self.is_running:
+                self.is_running = False
+                self.set_status("Timeout - Idle", "#ff5555")
+                self.log("Timeout reached. Resetting bot.")
+
+        threading.Timer(20.0, reset_flag).start()
         threading.Thread(target=self._run_solve, daemon=True).start()
 
     def verify_path(self, x, y, cell_w, cell_h, path):
         try:
-            screenshot = pyautogui.screenshot(region=(x, y, int(self.grid_size * cell_w), int(self.grid_size * cell_h)))
-            img = np.array(screenshot)
+            img = take_screenshot(x, y, int(self.grid_size * cell_w), int(self.grid_size * cell_h))
             for r, c in path:
                 cx = int(c * cell_w + cell_w / 2)
                 cy = int(r * cell_h + cell_h / 2)
@@ -378,9 +388,7 @@ class BotApp(ctk.CTk):
             w -= crop_margin * 2
             h -= crop_margin * 2
 
-            screenshot = pyautogui.screenshot(region=(x, y, w, h))
-            img = np.array(screenshot)
-            img = cv2.cvtColor(img, cv2.COLOR_RGB2BGR)
+            img = take_screenshot(x, y, w, h)
 
             cell_w = w / self.grid_size
             cell_h = h / self.grid_size
@@ -402,30 +410,19 @@ class BotApp(ctk.CTk):
 
                     hsv_cell = cv2.cvtColor(cell_img, cv2.COLOR_BGR2HSV)
                     
-                    # --- ABSOLUTELY NEW DETECTION ---
-                    # 1. Look for BRIGHT and SATURATED pixels (colored dots)
                     mask_colored = cv2.inRange(hsv_cell, np.array([0, 100, 80]), np.array([180, 255, 255]))
-                    
-                    # 2. Look for VERY LIGHT pixels (beige/white dots)
                     mask_white_dot = cv2.inRange(hsv_cell, np.array([0, 0, 200]), np.array([180, 70, 255]))
-                    
-                    # Combine them - this is the dot mask
                     mask_dot = cv2.bitwise_or(mask_colored, mask_white_dot)
                     
-                    # 3. Look for PURE WHITE text (number) to cut it out of the color
                     mask_text = cv2.inRange(hsv_cell, np.array([0, 0, 240]), np.array([180, 20, 255]))
-                    
-                    # Cut text from the dot
                     mask_dot_no_text = cv2.bitwise_and(mask_dot, cv2.bitwise_not(mask_text))
                     
-                    # If there was too much text and not enough color left, use the original mask
                     if np.sum(mask_dot_no_text > 0) < 50:
                         mask_dot_no_text = mask_dot
                         
                     dot_pixels = np.sum(mask_dot_no_text > 0)
                     cell_area = cell_img.shape[0] * cell_img.shape[1]
                     
-                    # If dot area is more than 15% of the cell, it's definitely a dot
                     if dot_pixels > cell_area * 0.15:
                         avg_b, avg_g, avg_r = cv2.mean(cell_img, mask=mask_dot_no_text)[:3]
                         color = (avg_b, avg_g, avg_r)
@@ -520,7 +517,7 @@ class BotApp(ctk.CTk):
                     time.sleep(0.02)
 
                     pydirectinput.mouseDown(button='left')
-                    time.sleep(0.03)  # Pause after click
+                    time.sleep(0.03) 
                     pydirectinput.moveRel(random.randint(2, 4), random.randint(2, 4))
                     time.sleep(0.01)
 
@@ -550,7 +547,7 @@ class BotApp(ctk.CTk):
                 if not success:
                     self.log(f"Failed to draw line {color_id}.")
 
-                time.sleep(0.05) # Small pause before next line
+                time.sleep(0.05)
 
             self.log("Done.")
             self.set_status("Done", "#55ff55")
