@@ -58,7 +58,7 @@ def smooth_drag(target_x, target_y):
         time.sleep(0.002)
     win32api.SetCursorPos((target_x, target_y))
 
-# --- SOLVER ---
+# --- SOLVER (HANG-PROOF) ---
 class FlowSolver:
     @staticmethod
     def solve(grid):
@@ -80,25 +80,12 @@ class FlowSolver:
             return (dist, min(p1[0], p2[0]), min(p1[1], p2[1]))
 
         colors = sorted(endpoints.keys(), key=get_priority)
-        
         start_time = time.time()
 
         def get_neighbors(r, c):
             for dr, dc in [(0, 1), (1, 0), (0, -1), (-1, 0)]:
                 nr, nc = r + dr, c + dc
                 if 0 <= nr < rows and 0 <= nc < cols: yield nr, nc
-
-        def get_paths(curr, end, visited):
-            if time.time() - start_time > 2.5:
-                return
-            if curr == end:
-                yield list(visited)
-                return
-            for nr, nc in get_neighbors(*curr):
-                if (nr, nc) not in visited and (grid[nr][nc] == 0 or (nr, nc) == end):
-                    visited.add((nr, nc))
-                    yield from get_paths((nr, nc), end, visited)
-                    visited.remove((nr, nc))
 
         def dfs(color_idx):
             if time.time() - start_time > 2.5:
@@ -114,7 +101,19 @@ class FlowSolver:
             color = colors[color_idx]
             start, end = endpoints[color]
             
-            for path in get_paths(start, end, {start}):
+            def find_paths(curr, visited):
+                if time.time() - start_time > 2.5:
+                    raise TimeoutError
+                if curr == end:
+                    yield list(visited)
+                    return
+                for nr, nc in get_neighbors(*curr):
+                    if (nr, nc) not in visited and (grid[nr][nc] == 0 or (nr, nc) == end):
+                        visited.add((nr, nc))
+                        yield from find_paths((nr, nc), visited)
+                        visited.remove((nr, nc))
+
+            for path in find_paths(start, {start}):
                 for r, c in path:
                     if grid[r][c] == 0: grid[r][c] = color
                 
@@ -128,23 +127,32 @@ class FlowSolver:
             if dfs(0):
                 paths = {}
                 for color in colors:
-                    p = []
-                    for r in range(rows):
-                        for c in range(cols):
-                            if grid[r][c] == color: p.append((r, c))
+                    path_cells = [(r, c) for r in range(rows) for c in range(cols) if grid[r][c] == color]
+                    if len(path_cells) < 2: return None
+                    
                     start_node = endpoints[color][0]
                     sorted_path = [start_node]
                     curr = start_node
-                    unvisited = set(p)
+                    unvisited = set(path_cells)
                     unvisited.remove(start_node)
-                    while unvisited:
+                    
+                    max_steps = rows * cols
+                    steps = 0
+                    
+                    while unvisited and steps < max_steps:
+                        steps += 1
+                        found = False
                         for dr, dc in [(0, 1), (1, 0), (0, -1), (-1, 0)]:
                             nxt = (curr[0] + dr, curr[1] + dc)
                             if nxt in unvisited:
                                 sorted_path.append(nxt)
                                 unvisited.remove(nxt)
                                 curr = nxt
+                                found = True
                                 break
+                        if not found:
+                            break
+                            
                     paths[color] = sorted_path
                 return paths
         except TimeoutError:
@@ -226,25 +234,38 @@ class BotApp(ctk.CTk):
         self.size_entry.insert(0, str(self.grid_size))
         self.size_entry.pack(side="left")
 
-        self.log_box = ctk.CTkTextbox(self, width=400, height=350, font=("Consolas", 12))
+        self.auto_solve_var = ctk.StringVar(value="off")
+        self.auto_switch = ctk.CTkSwitch(self, text="Auto Solver", command=self.toggle_auto_solve, variable=self.auto_solve_var, onvalue="on", offvalue="off")
+        self.auto_switch.pack(pady=15)
+
+        self.log_box = ctk.CTkTextbox(self, width=400, height=300, font=("Consolas", 12))
         self.log_box.pack(pady=10)
-        self.log_box.insert("0.0", "Attention:\nSelect the puzzle WITH the white border.\nThe bot will crop it automatically.\nPress F8 to solve.\n\n")
+        self.log_box.insert("0.0", "Attention:\nSelect the puzzle WITH the white border.\nPress F8 to solve.\n\n")
         self.log_box.configure(state="disabled")
 
         keyboard.add_hotkey('f8', lambda: self.after(0, self.solve_current))
         self.load_saved()
 
     def log(self, message):
-        self.after(0, self._log_ui, message)
+        try:
+            self.after(0, self._log_ui, message)
+        except Exception:
+            pass
 
     def _log_ui(self, message):
-        self.log_box.configure(state="normal")
-        self.log_box.insert("end", f"> {message}\n")
-        self.log_box.see("end")
-        self.log_box.configure(state="disabled")
+        try:
+            self.log_box.configure(state="normal")
+            self.log_box.insert("end", f"> {message}\n")
+            self.log_box.see("end")
+            self.log_box.configure(state="disabled")
+        except Exception:
+            pass
 
     def set_status(self, text, color):
-        self.after(0, lambda: self.status_label.configure(text=text, text_color=color))
+        try:
+            self.after(0, lambda: self.status_label.configure(text=text, text_color=color))
+        except Exception:
+            pass
 
     def load_saved(self):
         if os.path.exists(BBOX_FILE) and os.path.exists(SIZE_FILE):
@@ -270,7 +291,7 @@ class BotApp(ctk.CTk):
         w, h = x2 - x1, y2 - y1
         
         if w < 50 or h < 50:
-            self.log("Error: Selection too small. Hold LMB and drag over the puzzle.")
+            self.log("Error: Selection too small.")
             return
 
         self.grid_size = int(self.size_entry.get())
@@ -284,12 +305,51 @@ class BotApp(ctk.CTk):
         self.set_status("Scheme saved", "#55ff55")
         self.log(f"Scheme saved: {x1}, {y1}, {w}, {h}. Grid: {self.grid_size}x{self.grid_size}")
 
+    def toggle_auto_solve(self):
+        if self.auto_solve_var.get() == "on":
+            self.log("Auto Solver turned ON.")
+            self.set_status("Scanning...", "#ffaa00")
+            threading.Thread(target=self._auto_solve_loop, daemon=True).start()
+        else:
+            self.log("Auto Solver turned OFF.")
+            self.set_status("Idle", "#555555")
+
+    def _auto_solve_loop(self):
+        try:
+            while self.auto_solve_var.get() == "on":
+                if self.is_running or self.saved_bbox is None:
+                    time.sleep(0.5) 
+                    continue
+
+                if self.is_puzzle_visible():
+                    self.log("Puzzle found. Starting solve.")
+                    self.solve_current()
+                    time.sleep(3.0)
+                else:
+                    time.sleep(0.5)
+        except Exception as e:
+            self.log(f"Critical error: {e}")
+            self.is_running = False
+            self.set_status("Error", "#ff5555")
+
+    def is_puzzle_visible(self):
+        if self.saved_bbox is None:
+            return False
+        x, y, w, h = self.saved_bbox
+        if w <= 0 or h <= 0:
+            return False
+        try:
+            img = take_screenshot(x + w//2, y + h//2, 10, 10)
+            return np.mean(img) < 50
+        except:
+            return False
+
     def solve_current(self):
         if self.saved_bbox is None:
             self.log("Error: select the puzzle area first.")
             return
         if self.saved_bbox[2] <= 0 or self.saved_bbox[3] <= 0:
-            self.log("Error: saved area is empty. Select the puzzle again.")
+            self.log("Error: saved area is empty.")
             return
         if self.is_running: return
         
@@ -299,37 +359,57 @@ class BotApp(ctk.CTk):
         def reset_flag():
             if self.is_running:
                 self.is_running = False
-                self.set_status("Timeout - Idle", "#ff5555")
-                self.log("Timeout reached. Resetting bot.")
+                try:
+                    if self.winfo_exists():
+                        self.set_status("Timeout - Idle", "#ff5555")
+                        self.log("Timeout reached. Resetting bot.")
+                except Exception:
+                    pass
 
-        threading.Timer(15.0, reset_flag).start()
+        threading.Timer(10.0, reset_flag).start()
         threading.Thread(target=self._run_solve, daemon=True).start()
 
     def _run_solve(self):
         self.log("Taking screenshot and scanning...")
         try:
             x, y, w, h = self.saved_bbox
-
-            if w <= 0 or h <= 0:
-                self.log("Area size error.")
-                return False
-
-            # MATH CROP (FORCE SQUARE)
-            size = min(w, h)
-            x += (w - size) // 2
-            y += (h - size) // 2
-            w = size
-            h = size
-
-            crop_margin = int(w * 0.03)
-            x += crop_margin
-            y += crop_margin
-            w -= crop_margin * 2
-            h -= crop_margin * 2
-
-            # --- ONLY ONE SCREENSHOT TAKEN HERE ---
             img = take_screenshot(x, y, w, h)
 
+            gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+            _, thresh = cv2.threshold(gray, 150, 255, cv2.THRESH_BINARY)
+            contours, _ = cv2.findContours(thresh, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+            
+            best_rect = None
+            max_area = 0
+            for cnt in contours:
+                bx, by, bw, bh = cv2.boundingRect(cnt)
+                aspect_ratio = float(bw) / bh
+                area = bw * bh
+                if 0.8 < aspect_ratio < 1.2 and bw > 200 and bh > 200:
+                    if area > max_area:
+                        max_area = area
+                        best_rect = (bx, by, bw, bh)
+            
+            if best_rect:
+                bx, by, bw, bh = best_rect
+                margin_x = int(bw * 0.02)
+                margin_y = int(bh * 0.02)
+                x += bx + margin_x
+                y += by + margin_y
+                w = bw - margin_x * 2
+                h = bh - margin_y * 2
+                self.log("Aligned to white border.")
+            else:
+                margin_x = int(w * 0.03)
+                margin_y = int(h * 0.03)
+                x += margin_x
+                y += margin_y
+                w -= margin_x * 2
+                h -= margin_y * 2
+                self.log("Border not found, using forced crop.")
+                
+            img = take_screenshot(x, y, w, h)
+            
             cell_w = w / self.grid_size
             cell_h = h / self.grid_size
 
@@ -350,17 +430,16 @@ class BotApp(ctk.CTk):
 
                     hsv_cell = cv2.cvtColor(cell_img, cv2.COLOR_BGR2HSV)
                     
-                    mask_colored = cv2.inRange(hsv_cell, np.array([0, 100, 80]), np.array([180, 255, 255]))
-                    mask_white_dot = cv2.inRange(hsv_cell, np.array([0, 0, 200]), np.array([180, 70, 255]))
+                    mask_colored = cv2.inRange(hsv_cell, np.array([0, 100, 70]), np.array([180, 255, 255]))
+                    mask_white_dot = cv2.inRange(hsv_cell, np.array([0, 0, 170]), np.array([180, 70, 255]))
                     mask_dot = cv2.bitwise_or(mask_colored, mask_white_dot)
                     
-                    mask_text = cv2.inRange(hsv_cell, np.array([0, 0, 240]), np.array([180, 20, 255]))
+                    mask_text = cv2.inRange(hsv_cell, np.array([0, 0, 220]), np.array([180, 30, 255]))
                     mask_dot_no_text = cv2.bitwise_and(mask_dot, cv2.bitwise_not(mask_text))
                     
                     if np.sum(mask_dot_no_text > 0) < 50:
                         mask_dot_no_text = mask_dot
                         
-                    # CLEAN UP NOISE
                     kernel = np.ones((3,3), np.uint8)
                     mask_dot_no_text = cv2.morphologyEx(mask_dot_no_text, cv2.MORPH_OPEN, kernel)
 
@@ -369,37 +448,38 @@ class BotApp(ctk.CTk):
                     if contours:
                         largest_contour = max(contours, key=cv2.contourArea)
                         area = cv2.contourArea(largest_contour)
-                        cell_area = cell_img.shape[0] * cell_img.shape[1]
+                        cell_area = cell_w * cell_h
                         
-                        # Require real area to avoid noise
-                        if area > cell_area * 0.10:
-                            avg_b, avg_g, avg_r = cv2.mean(cell_img, mask=mask_dot_no_text)[:3]
-                            color = (avg_b, avg_g, avg_r)
-                            
-                            matched = False
-                            for existing_color, cid in color_to_id.items():
-                                dist = np.linalg.norm(np.array(color) - np.array(existing_color))
-                                if dist < 50: 
-                                    raw_grid[r][c] = cid
-                                    matched = True
-                                    break
-                            
-                            if not matched:
-                                color_to_id[color] = next_id
-                                raw_grid[r][c] = next_id
-                                next_id += 1
+                        if area > cell_area * 0.15:
+                            bx, by, bw, bh = cv2.boundingRect(largest_contour)
+                            if 0.5 < float(bw) / bh < 2.0: 
+                                avg_b, avg_g, avg_r = cv2.mean(cell_img, mask=mask_dot_no_text)[:3]
+                                color = (avg_b, avg_g, avg_r)
                                 
-                            M = cv2.moments(largest_contour)
-                            if M["m00"] != 0:
-                                cx_local = int(M["m10"] / M["m00"])
-                                cy_local = int(M["m01"] / M["m00"])
-                                dot_coords[(r, c)] = (cx1 + cx_local, cy1 + cy_local)
-                            else:
-                                dot_coords[(r, c)] = (cx1 + int(cell_w/2), cy1 + int(cell_h/2))
+                                matched = False
+                                for existing_color, cid in color_to_id.items():
+                                    dist = np.linalg.norm(np.array(color) - np.array(existing_color))
+                                    if dist < 55: 
+                                        raw_grid[r][c] = cid
+                                        matched = True
+                                        break
                                 
-                            dx, dy = dot_coords[(r, c)]
-                            cv2.circle(debug_img, (dx, dy), 3, (0, 255, 0), -1)
-                            cv2.rectangle(debug_img, (dx-6, dy-16), (dx+6, dy-4), (int(avg_b), int(avg_g), int(avg_r)), -1)
+                                if not matched:
+                                    color_to_id[color] = next_id
+                                    raw_grid[r][c] = next_id
+                                    next_id += 1
+                                    
+                                M = cv2.moments(largest_contour)
+                                if M["m00"] != 0:
+                                    cx_local = int(M["m10"] / M["m00"])
+                                    cy_local = int(M["m01"] / M["m00"])
+                                    dot_coords[(r, c)] = (cx1 + cx_local, cy1 + cy_local)
+                                else:
+                                    dot_coords[(r, c)] = (cx1 + int(cell_w/2), cy1 + int(cell_h/2))
+                                    
+                                dx, dy = dot_coords[(r, c)]
+                                cv2.circle(debug_img, (dx, dy), 3, (0, 255, 0), -1)
+                                cv2.rectangle(debug_img, (dx-6, dy-16), (dx+6, dy-4), (int(avg_b), int(avg_g), int(avg_r)), -1)
 
             for i in range(1, self.grid_size):
                 cv2.line(debug_img, (int(i*cell_w), 0), (int(i*cell_w), h), (0, 0, 255), 2)
@@ -424,7 +504,7 @@ class BotApp(ctk.CTk):
 
             solution = FlowSolver.solve(raw_grid)
             if not solution:
-                self.log("Solution not found. (Puzzle not completely filled or search timed out)")
+                self.log("Solution not found.")
                 self.set_status("No solution", "#ff5555")
                 return False
 
