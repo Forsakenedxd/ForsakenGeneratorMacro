@@ -25,16 +25,15 @@ sys.setrecursionlimit(10000)
 BBOX_FILE = "saved_bbox.txt"
 SIZE_FILE = "saved_size.txt"
 
-# --- FAST & THREAD-SAFE SCREENSHOT FUNCTION ---
-def take_screenshot(x, y, w, h):
-    with mss.mss() as sct:
-        monitor = {"top": y, "left": x, "width": w, "height": h}
-        sct_img = sct.grab(monitor)
-        # Convert to BGR (mss captures BGRA)
-        img = np.array(sct_img)[:, :, :3]
-        return img
+# --- FAST SCREENSHOT ---
+sct = mss.MSS()
 
-# --- MOVEMENT (BALANCED) ---
+def take_screenshot(x, y, w, h):
+    monitor = {"top": y, "left": x, "width": w, "height": h}
+    sct_img = sct.grab(monitor)
+    return np.array(sct_img)[:, :, :3]
+
+# --- MOVEMENT ---
 def smooth_move(target_x, target_y):
     start_x, start_y = win32api.GetCursorPos()
     dist = max(abs(target_x - start_x), abs(target_y - start_y))
@@ -90,7 +89,7 @@ class FlowSolver:
                 if 0 <= nr < rows and 0 <= nc < cols: yield nr, nc
 
         def get_paths(curr, end, visited):
-            if time.time() - start_time > 3.0:
+            if time.time() - start_time > 2.5:
                 return
             if curr == end:
                 yield list(visited)
@@ -102,7 +101,7 @@ class FlowSolver:
                     visited.remove((nr, nc))
 
         def dfs(color_idx):
-            if time.time() - start_time > 3.0:
+            if time.time() - start_time > 2.5:
                 raise TimeoutError
 
             if color_idx == len(colors): 
@@ -197,7 +196,7 @@ class BotApp(ctk.CTk):
     def __init__(self):
         super().__init__()
         self.title("Flow Free Auto-Solver")
-        self.geometry("450x700")
+        self.geometry("450x650")
         
         ctk.set_appearance_mode("dark")
         ctk.set_default_color_theme("blue")
@@ -227,13 +226,9 @@ class BotApp(ctk.CTk):
         self.size_entry.insert(0, str(self.grid_size))
         self.size_entry.pack(side="left")
 
-        self.auto_solve_var = ctk.StringVar(value="off")
-        self.auto_switch = ctk.CTkSwitch(self, text="Auto Solver", command=self.toggle_auto_solve, variable=self.auto_solve_var, onvalue="on", offvalue="off")
-        self.auto_switch.pack(pady=15)
-
-        self.log_box = ctk.CTkTextbox(self, width=400, height=300, font=("Consolas", 12))
+        self.log_box = ctk.CTkTextbox(self, width=400, height=350, font=("Consolas", 12))
         self.log_box.pack(pady=10)
-        self.log_box.insert("0.0", "Attention:\nSelect the puzzle WITH the white border.\nThe bot will crop it automatically.\n\n")
+        self.log_box.insert("0.0", "Attention:\nSelect the puzzle WITH the white border.\nThe bot will crop it automatically.\nPress F8 to solve.\n\n")
         self.log_box.configure(state="disabled")
 
         keyboard.add_hotkey('f8', lambda: self.after(0, self.solve_current))
@@ -289,46 +284,6 @@ class BotApp(ctk.CTk):
         self.set_status("Scheme saved", "#55ff55")
         self.log(f"Scheme saved: {x1}, {y1}, {w}, {h}. Grid: {self.grid_size}x{self.grid_size}")
 
-    def toggle_auto_solve(self):
-        if self.auto_solve_var.get() == "on":
-            self.log("Auto Solver turned ON.")
-            self.set_status("Scanning...", "#ffaa00")
-            threading.Thread(target=self._auto_solve_loop, daemon=True).start()
-        else:
-            self.log("Auto Solver turned OFF.")
-            self.set_status("Idle", "#555555")
-
-    def _auto_solve_loop(self):
-        try:
-            while self.auto_solve_var.get() == "on":
-                if self.is_running or self.saved_bbox is None:
-                    time.sleep(0.5) 
-                    continue
-
-                if self.is_puzzle_visible():
-                    self.log("Puzzle found. Starting solve.")
-                    self.solve_current()
-                    # The solve_current will handle the threading and watchdog
-                    time.sleep(4.0) # Wait for the solve to finish before scanning again
-                else:
-                    time.sleep(0.5)
-        except Exception as e:
-            self.log(f"Critical error in Auto Solver: {e}")
-            self.is_running = False
-            self.set_status("Error", "#ff5555")
-
-    def is_puzzle_visible(self):
-        if self.saved_bbox is None:
-            return False
-        x, y, w, h = self.saved_bbox
-        if w <= 0 or h <= 0:
-            return False
-        try:
-            img = take_screenshot(x + w//2, y + h//2, 10, 10)
-            return np.mean(img) < 50
-        except:
-            return False
-
     def solve_current(self):
         if self.saved_bbox is None:
             self.log("Error: select the puzzle area first.")
@@ -341,32 +296,17 @@ class BotApp(ctk.CTk):
         self.is_running = True
         self.set_status("Solving...", "#55ff55")
         
-        # --- WATCHDOG TIMER ---
-        # If the thread hangs for some reason, this resets the bot after 20 seconds
         def reset_flag():
             if self.is_running:
                 self.is_running = False
                 self.set_status("Timeout - Idle", "#ff5555")
                 self.log("Timeout reached. Resetting bot.")
 
-        threading.Timer(20.0, reset_flag).start()
+        threading.Timer(15.0, reset_flag).start()
         threading.Thread(target=self._run_solve, daemon=True).start()
 
-    def verify_path(self, x, y, cell_w, cell_h, path):
-        try:
-            img = take_screenshot(x, y, int(self.grid_size * cell_w), int(self.grid_size * cell_h))
-            for r, c in path:
-                cx = int(c * cell_w + cell_w / 2)
-                cy = int(r * cell_h + cell_h / 2)
-                patch = img[max(0, cy-5):cy+5, max(0, cx-5):cx+5]
-                if np.mean(patch) < 30: 
-                    return False
-            return True
-        except Exception:
-            return False
-
     def _run_solve(self):
-        self.log("Scanning area...")
+        self.log("Taking screenshot and scanning...")
         try:
             x, y, w, h = self.saved_bbox
 
@@ -374,20 +314,20 @@ class BotApp(ctk.CTk):
                 self.log("Area size error.")
                 return False
 
-            # --- MATH CROP (FORCE SQUARE) ---
+            # MATH CROP (FORCE SQUARE)
             size = min(w, h)
             x += (w - size) // 2
             y += (h - size) // 2
             w = size
             h = size
 
-            # Cut 3% from edges to remove the white border
             crop_margin = int(w * 0.03)
             x += crop_margin
             y += crop_margin
             w -= crop_margin * 2
             h -= crop_margin * 2
 
+            # --- ONLY ONE SCREENSHOT TAKEN HERE ---
             img = take_screenshot(x, y, w, h)
 
             cell_w = w / self.grid_size
@@ -420,37 +360,46 @@ class BotApp(ctk.CTk):
                     if np.sum(mask_dot_no_text > 0) < 50:
                         mask_dot_no_text = mask_dot
                         
-                    dot_pixels = np.sum(mask_dot_no_text > 0)
-                    cell_area = cell_img.shape[0] * cell_img.shape[1]
+                    # CLEAN UP NOISE
+                    kernel = np.ones((3,3), np.uint8)
+                    mask_dot_no_text = cv2.morphologyEx(mask_dot_no_text, cv2.MORPH_OPEN, kernel)
+
+                    contours, _ = cv2.findContours(mask_dot_no_text, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
                     
-                    if dot_pixels > cell_area * 0.15:
-                        avg_b, avg_g, avg_r = cv2.mean(cell_img, mask=mask_dot_no_text)[:3]
-                        color = (avg_b, avg_g, avg_r)
+                    if contours:
+                        largest_contour = max(contours, key=cv2.contourArea)
+                        area = cv2.contourArea(largest_contour)
+                        cell_area = cell_img.shape[0] * cell_img.shape[1]
                         
-                        matched = False
-                        for existing_color, cid in color_to_id.items():
-                            dist = np.linalg.norm(np.array(color) - np.array(existing_color))
-                            if dist < 50: 
-                                raw_grid[r][c] = cid
-                                matched = True
-                                break
-                        
-                        if not matched:
-                            color_to_id[color] = next_id
-                            raw_grid[r][c] = next_id
-                            next_id += 1
+                        # Require real area to avoid noise
+                        if area > cell_area * 0.10:
+                            avg_b, avg_g, avg_r = cv2.mean(cell_img, mask=mask_dot_no_text)[:3]
+                            color = (avg_b, avg_g, avg_r)
                             
-                        M = cv2.moments(mask_dot_no_text)
-                        if M["m00"] != 0:
-                            cx_local = int(M["m10"] / M["m00"])
-                            cy_local = int(M["m01"] / M["m00"])
-                            dot_coords[(r, c)] = (cx1 + cx_local, cy1 + cy_local)
-                        else:
-                            dot_coords[(r, c)] = (cx1 + int(cell_w/2), cy1 + int(cell_h/2))
+                            matched = False
+                            for existing_color, cid in color_to_id.items():
+                                dist = np.linalg.norm(np.array(color) - np.array(existing_color))
+                                if dist < 50: 
+                                    raw_grid[r][c] = cid
+                                    matched = True
+                                    break
                             
-                        dx, dy = dot_coords[(r, c)]
-                        cv2.circle(debug_img, (dx, dy), 3, (0, 255, 0), -1)
-                        cv2.rectangle(debug_img, (dx-6, dy-16), (dx+6, dy-4), (int(avg_b), int(avg_g), int(avg_r)), -1)
+                            if not matched:
+                                color_to_id[color] = next_id
+                                raw_grid[r][c] = next_id
+                                next_id += 1
+                                
+                            M = cv2.moments(largest_contour)
+                            if M["m00"] != 0:
+                                cx_local = int(M["m10"] / M["m00"])
+                                cy_local = int(M["m01"] / M["m00"])
+                                dot_coords[(r, c)] = (cx1 + cx_local, cy1 + cy_local)
+                            else:
+                                dot_coords[(r, c)] = (cx1 + int(cell_w/2), cy1 + int(cell_h/2))
+                                
+                            dx, dy = dot_coords[(r, c)]
+                            cv2.circle(debug_img, (dx, dy), 3, (0, 255, 0), -1)
+                            cv2.rectangle(debug_img, (dx-6, dy-16), (dx+6, dy-4), (int(avg_b), int(avg_g), int(avg_r)), -1)
 
             for i in range(1, self.grid_size):
                 cv2.line(debug_img, (int(i*cell_w), 0), (int(i*cell_w), h), (0, 0, 255), 2)
@@ -479,7 +428,7 @@ class BotApp(ctk.CTk):
                 self.set_status("No solution", "#ff5555")
                 return False
 
-            self.log("Solution found. Switching to Roblox window.")
+            self.log("Solution found. Drawing lines...")
 
             try:
                 windows = gw.getWindowsWithTitle('Roblox')
@@ -489,13 +438,9 @@ class BotApp(ctk.CTk):
             except Exception:
                 pass
 
-            self.log("Drawing lines...")
-
             all_colors = list(solution.keys())
             
             for i, (color_id, path) in enumerate(solution.items()):
-                is_last_color = (i == len(all_colors) - 1) 
-                
                 start_r, start_c = path[0]
                 end_r, end_c = path[-1]
                 
@@ -507,46 +452,29 @@ class BotApp(ctk.CTk):
                 end_x += x + random.randint(-2, 2)
                 end_y += y + random.randint(-2, 2)
 
-                success = False
-                for attempt in range(2): 
-                    pydirectinput.mouseUp(button='left')
-                    win32api.mouse_event(win32con.MOUSEEVENTF_LEFTUP, 0, 0, 0, 0)
-                    time.sleep(0.02)
+                pydirectinput.mouseUp(button='left')
+                win32api.mouse_event(win32con.MOUSEEVENTF_LEFTUP, 0, 0, 0, 0)
+                time.sleep(0.02)
 
-                    smooth_move(start_x, start_y)
-                    time.sleep(0.02)
+                smooth_move(start_x, start_y)
+                time.sleep(0.02)
 
-                    pydirectinput.mouseDown(button='left')
-                    time.sleep(0.03) 
-                    pydirectinput.moveRel(random.randint(2, 4), random.randint(2, 4))
-                    time.sleep(0.01)
+                pydirectinput.mouseDown(button='left')
+                time.sleep(0.03) 
+                pydirectinput.moveRel(random.randint(2, 4), random.randint(2, 4))
+                time.sleep(0.01)
 
-                    for j in range(1, len(path) - 1):
-                        r, c = path[j]
-                        target_x = int(x + (c * cell_w) + (cell_w / 2))
-                        target_y = int(y + (r * cell_h) + (cell_h / 2))
-                        smooth_drag(target_x, target_y)
+                for j in range(1, len(path) - 1):
+                    r, c = path[j]
+                    target_x = int(x + (c * cell_w) + (cell_w / 2))
+                    target_y = int(y + (r * cell_h) + (cell_h / 2))
+                    smooth_drag(target_x, target_y)
 
-                    smooth_drag(end_x, end_y)
+                smooth_drag(end_x, end_y)
 
-                    pydirectinput.mouseUp(button='left')
-                    win32api.mouse_event(win32con.MOUSEEVENTF_LEFTUP, 0, 0, 0, 0)
-                    
-                    if is_last_color:
-                        success = True
-                        break
-                        
-                    time.sleep(0.05) 
-
-                    if self.verify_path(x, y, cell_w, cell_h, path):
-                        success = True
-                        break
-                    else:
-                        self.log(f"Line {color_id} broke. Redrawing.")
-
-                if not success:
-                    self.log(f"Failed to draw line {color_id}.")
-
+                pydirectinput.mouseUp(button='left')
+                win32api.mouse_event(win32con.MOUSEEVENTF_LEFTUP, 0, 0, 0, 0)
+                
                 time.sleep(0.05)
 
             self.log("Done.")
