@@ -186,7 +186,7 @@ class ScreenSelector:
 class BotApp(ctk.CTk):
     def __init__(self):
         super().__init__()
-        self.title("Flow Free Auto-Solver")
+        self.title("generator solver 3000")
         self.geometry("450x700")
         
         ctk.set_appearance_mode("dark")
