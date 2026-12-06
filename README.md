@@ -13,7 +13,7 @@ what it got:
 1. download this forsaken gen solver
 2. open cmd or where u put this file in
 3. type in cmd this: python flow_bot.py
-4. if u got error u need to install: opencv-python numpy pyautogui pydirectinput customtkinter pywin32 keyboard pygetwindow
-5. heres command to install it all: pip install opencv-python numpy pyautogui pydirectinput customtkinter pywin32 keyboard pygetwindow
+4. if u got error u need to install: opencv-python numpy pyautogui pydirectinput customtkinter pywin32 keyboard pygetwindow, mss
+5. heres command to install it all: pip install opencv-python numpy pyautogui pydirectinput customtkinter pywin32 keyboard pygetwindow mss
 ![howitlookslikeyes](https://github.com/Forsakenedxd/ForsakenGeneratorMacro/blob/3935a3f8b215ec7f984d9c7e1f96957cc494f34d/image.png?raw=true)
 ![yes](https://github.com/Forsakenedxd/ForsakenGeneratorMacro/blob/bfdbb1faf3c9d615cc9c265b92f18ef1777c4a44/showcase.mp4?raw=false)
