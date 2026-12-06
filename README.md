@@ -9,4 +9,4 @@ what it got:
 
 # WARNING! this can get u banned cuz forsaken is crying over with anything
 # also if theres any bugs pls tell me about them idk how maybe in my discord server https://discord.gg/xNdWfmYyq8
-https://github.com/Forsakenedxd/ForsakenGeneratorMacro/blob/3935a3f8b215ec7f984d9c7e1f96957cc494f34d/image.png
+![image alt](https://github.com/Forsakenedxd/ForsakenGeneratorMacro/blob/3935a3f8b215ec7f984d9c7e1f96957cc494f34d/image.png?raw=true)
