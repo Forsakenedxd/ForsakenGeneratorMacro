@@ -1,4 +1,5 @@
 # WARNING! WORKS ONLY FOR OLD GENERATOR PUZZLES  WITH WIRES OR WHATEVER IT IS!
+a simple macro for forsaken for generators and it works
 yo uhh so it just a simple macro that NOT made by deepseek or chat gpt trust
 and also it works
 what it got: 
