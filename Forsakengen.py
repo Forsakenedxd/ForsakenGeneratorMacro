@@ -1,0 +1,946 @@
+import cv2
+import numpy as np
+import pyautogui
+import time
+import random
+import sys
+import os
+import math
+import threading
+from collections import deque
+import tkinter as tk
+import customtkinter as ctk
+import pygetwindow as gw
+import pydirectinput
+import win32api
+import win32con
+import keyboard
+import mss
+
+pyautogui.FAILSAFE = False
+pydirectinput.FAILSAFE = False
+pydirectinput.PAUSE = 0.0
+
+sys.setrecursionlimit(10000)
+
+# --- FILES ---
+BBOX_FILE = "saved_bbox.txt"
+SIZE_FILE = "saved_size.txt"
+
+# --- FAST SCREENSHOT ---
+sct = mss.MSS()
+
+def take_screenshot(x, y, w, h):
+    monitor = {"top": y, "left": x, "width": w, "height": h}
+    sct_img = sct.grab(monitor)
+    return np.array(sct_img)[:, :, :3]
+
+# --- MOVEMENT ---
+def smooth_move(target_x, target_y):
+    start_x, start_y = win32api.GetCursorPos()
+    dist = max(abs(target_x - start_x), abs(target_y - start_y))
+    if dist == 0: return
+    steps = max(6, int(dist / 15))
+    step_x = (target_x - start_x) / steps
+    step_y = (target_y - start_y) / steps
+    for _ in range(steps):
+        pydirectinput.moveRel(int(step_x), int(step_y))
+        time.sleep(0.001)
+    win32api.SetCursorPos((target_x, target_y))
+
+def smooth_drag(target_x, target_y):
+    start_x, start_y = win32api.GetCursorPos()
+    dist = max(abs(target_x - start_x), abs(target_y - start_y))
+    if dist == 0: return
+    steps = max(10, int(dist / 8))
+    step_x = (target_x - start_x) / steps
+    step_y = (target_y - start_y) / steps
+    for _ in range(steps):
+        pydirectinput.moveRel(int(step_x), int(step_y))
+        time.sleep(0.002)
+    win32api.SetCursorPos((target_x, target_y))
+
+# --- SOLVER (P1: head-driven pruned DFS, returns real ordered paths) ---
+class FlowSolver:
+    """Numberlink solver, Forsaken rules: paths fill the whole board, no
+    crossing/overlap, 4-directional steps only.
+
+    solve(grid, time_limit) -> {pair_id: [(r, c), ...]} with each path listed
+    from one dot to the other (ready to drag cell by cell), or None.
+
+    Algorithm: endpoint-driven DFS. At every step the search extends the head
+    of the open pair with the fewest legal moves (forced corridors are taken
+    immediately), one cell at a time. Pruning: a free cell left with no or a
+    single free neighbour can only be covered by the active head; a completed
+    pair triggers reachability BFS for every remaining pair plus a free-region
+    check, so contradictions surface early.
+    """
+
+    @staticmethod
+    def solve(grid, time_limit=5.0):
+        rows = len(grid)
+        cols = len(grid[0]) if rows else 0
+        n = rows * cols
+        if n == 0:
+            return None
+
+        endpoints = {}
+        for r in range(rows):
+            for c in range(cols):
+                v = int(grid[r][c])
+                if v != 0:
+                    endpoints.setdefault(v, []).append((r, c))
+        if not endpoints:
+            return None
+        for color, pts in endpoints.items():
+            if len(pts) != 2:
+                return None
+
+        start_time = time.time()
+
+        def check_time():
+            if time.time() - start_time > time_limit:
+                raise TimeoutError
+
+        pids = sorted(endpoints)
+        start_of, target_of = {}, {}
+        for pid, (a, b) in endpoints.items():
+            start_of[pid] = a[0] * cols + a[1]
+            target_of[pid] = b[0] * cols + b[1]
+        endpoint_owner = {}
+        for p in pids:
+            endpoint_owner[start_of[p]] = p
+            endpoint_owner[target_of[p]] = p
+
+        def neighbors(i):
+            r, c = divmod(i, cols)
+            out = []
+            if r > 0: out.append(i - cols)
+            if r < rows - 1: out.append(i + cols)
+            if c > 0: out.append(i - 1)
+            if c < cols - 1: out.append(i + 1)
+            return out
+
+        adj = [neighbors(i) for i in range(n)]
+        used = [False] * n
+        for s in (a[0] * cols + a[1] for a, _b in endpoints.values()):
+            used[s] = True  # every path starts on its dot; it is used from the outset
+        deg = [sum(1 for x in adj[i] if not used[x]) for i in range(n)]
+        used_count = sum(used)
+        path_cells = {p: [] for p in pids}
+        solution = {}
+
+        def reachable(a, b, blocked):
+            seen = {a}
+            dq = deque([a])
+            while dq:
+                cur = dq.popleft()
+                if cur == b:
+                    return True
+                for nxt in adj[cur]:
+                    if not used[nxt] and nxt not in blocked and nxt not in seen:
+                        seen.add(nxt)
+                        dq.append(nxt)
+            return False
+
+        def completion_feasible(open_list, heads):
+            blocked = frozenset(cell for q in open_list for cell in (start_of[q], target_of[q]))
+            need = 0
+            for q in open_list:
+                src, tgt = heads[q], target_of[q]
+                if not reachable(src, tgt, blocked - {src, tgt}):
+                    return False
+                need += abs(src // cols - tgt // cols) + abs(src % cols - tgt % cols)
+            if used_count + need > n:
+                return False
+            # every free region must contain an endpoint of an open pair
+            seen = [False] * n
+            for i in range(n):
+                if used[i] or seen[i]:
+                    continue
+                region = [i]
+                seen[i] = True
+                has_ep = i in blocked
+                qi = 0
+                while qi < len(region):
+                    cur = region[qi]
+                    qi += 1
+                    for nxt in adj[cur]:
+                        if not used[nxt] and not seen[nxt]:
+                            seen[nxt] = True
+                            region.append(nxt)
+                            if nxt in blocked:
+                                has_ep = True
+                if not has_ep:
+                    return False
+            return True
+
+        def degree_scan(open_list, heads):
+            """Unused cells that can no longer be covered kill the branch."""
+            open_set = set(open_list)
+            head_cells = [heads[q] for q in open_list]
+            for x in range(n):
+                if used[x]:
+                    continue
+                d = deg[x]
+                owner = endpoint_owner.get(x)
+                if d == 0:
+                    if owner is None or owner not in open_set:
+                        return False
+                    if x == start_of[owner] and heads[owner] == x:
+                        # unstarted pair sealed in: only solvable if the dots touch
+                        if target_of[owner] not in adj[x]:
+                            return False
+                    elif heads[owner] not in adj[x]:
+                        return False
+                elif d == 1 and owner is None:
+                    if not any(h in adj[x] for h in head_cells):
+                        return False
+            return True
+
+        def candidates(q, head):
+            return [c for c in adj[head]
+                    if not used[c] and (c not in endpoint_owner or endpoint_owner[c] == q)]
+
+        def dfs(open_list, heads):
+            nonlocal used_count
+            check_time()
+            if not open_list:
+                if used_count != n:
+                    return False
+                for p in pids:
+                    solution[p] = [start_of[p]] + path_cells[p]
+                return True
+            # extend the most constrained head first; a forced move can't be beaten
+            best_p, best_cands = None, None
+            for q in open_list:
+                cands = candidates(q, heads[q])
+                if not cands:
+                    return False
+                if best_cands is None or len(cands) < len(best_cands):
+                    best_p, best_cands = q, cands
+                    if len(cands) == 1:
+                        break
+            t = target_of[best_p]
+            open_set_own = set(open_list)
+            best_cands.sort(key=lambda c: abs(c // cols - t // cols) + abs(c % cols - t % cols))
+            head0 = heads[best_p]
+            for c in best_cands:
+                used[c] = True
+                used_count += 1
+                for x in adj[c]:
+                    if not used[x]:
+                        deg[x] -= 1
+                path_cells[best_p].append(c)
+                if c == t:
+                    open2 = [q for q in open_list if q != best_p]
+                    if not open2:
+                        if used_count == n:
+                            for p in pids:
+                                solution[p] = [start_of[p]] + path_cells[p]
+                            return True
+                    else:
+                        if completion_feasible(open2, heads) and degree_scan(open2, heads) \
+                                and dfs(open2, heads):
+                            return True
+                else:
+                    # a free neighbour with zero free neighbours is only reachable
+                    # through the active head or a sealed-in touching pair
+                    dead = False
+                    for x in adj[c]:
+                        if used[x] or deg[x] != 0 or x == t:
+                            continue
+                        o = endpoint_owner.get(x)
+                        alive = False
+                        if o is not None and o in open_set_own:
+                            if x == start_of[o] and heads[o] == x:
+                                alive = target_of[o] in adj[x]
+                            else:
+                                alive = heads[o] in adj[x]
+                        if not alive:
+                            dead = True
+                            break
+                    if not dead:
+                        heads[best_p] = c
+                        if dfs(open_list, heads):
+                            return True
+                        heads[best_p] = head0
+                path_cells[best_p].pop()
+                for x in adj[c]:
+                    if not used[x]:
+                        deg[x] += 1
+                used[c] = False
+                used_count -= 1
+            return False
+
+        heads = dict(start_of)
+        open_all = list(pids)
+        try:
+            if completion_feasible(open_all, heads) and degree_scan(open_all, heads) \
+                    and dfs(open_all, heads):
+                out = {}
+                for p in pids:
+                    path = solution[p]
+                    out[p] = [(i // cols, i % cols) for i in path]
+                return out
+        except TimeoutError:
+            return None
+        except RecursionError:
+            return None
+        return None
+
+# --- BOARD DETECTION (P2, P7, P8: rebuilt against real Samsaken captures) ---
+# What the game actually draws (verified on screenshots + the decompiled
+# Generator/FlowGame source):
+#   * a thin, grunge-broken white border around a near-black interior, on a
+#     bright saturated map (a dark UI panel may sit flush against the board)
+#   * round dots, diameter ~ 0.5-0.6 of a cell, one solid Color3 per pair,
+#     with a white number printed on top of each dot
+#   * pair colors >= 75 RGB apart (Generator.GenerateColor guarantees it)
+# So: locate the board via its dark interior (candidates are validated by
+# fitting dots), find dots as scale-free round blobs, take each dot's median
+# color from eroded non-text pixels, and match pairs in RGB + chromaticity.
+
+def _find_board(img):
+    """Board-interior candidates, best first. Returns [((x, y, w, h), source)]."""
+    out = []
+    hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV)
+    # 1) big near-black square = board interior; survives a broken grunge
+    #    border, and bright map pixels stay out of the mask. The aspect guard
+    #    rejects the tall dark UI panel that sits flush against the board.
+    dark = cv2.inRange(hsv, np.array([0, 0, 0]), np.array([180, 255, 60]))
+    cnts, _ = cv2.findContours(dark, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    cands = []
+    for cnt in cnts:
+        bx, by, bw, bh = cv2.boundingRect(cnt)
+        if bw < 150 or bh < 150:
+            continue
+        if 0.85 < float(bw) / bh < 1.15:
+            cands.append((bw * bh, (bx, by, bw, bh)))
+    if cands:
+        cands.sort(reverse=True)
+        out.append((cands[0][1], "dark"))
+    # 2) white border ring fallback (close() bridges the grunge gaps; the
+    #    saturation bound keeps bright but colored dots out of the mask)
+    whiteish = cv2.inRange(hsv, np.array([0, 0, 170]), np.array([180, 70, 255]))
+    whiteish = cv2.morphologyEx(whiteish, cv2.MORPH_CLOSE, np.ones((15, 15), np.uint8))
+    cnts, _ = cv2.findContours(whiteish, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    best, best_a = None, 0
+    for cnt in cnts:
+        bx, by, bw, bh = cv2.boundingRect(cnt)
+        if bw < 150 or bh < 150:
+            continue
+        if 0.8 < float(bw) / bh < 1.2 and bw * bh > best_a:
+            best_a, best = bw * bh, (bx, by, bw, bh)
+    if best:
+        bx, by, bw, bh = best
+        mx, my = int(bw * 0.02), int(bh * 0.02)
+        out.append(((bx + mx, by + my, bw - mx * 2, bh - my * 2), "border"))
+    return out
+
+def _colors_match(bgr_a, bgr_b):
+    """Same pair = the same Color3 on screen; different pairs are >= 75 RGB
+    apart in the generator. Measured on real captures: same-pair distance ~0,
+    closest different pair ~101. Chromaticity ignores brightness (vignette)."""
+    a = np.asarray(bgr_a, float)
+    b = np.asarray(bgr_b, float)
+    if float(np.sqrt(np.sum((a - b) ** 2))) >= 50:
+        return False
+    ca = a / max(float(np.sum(a)), 1.0)
+    cb = b / max(float(np.sum(b)), 1.0)
+    return float(np.sqrt(np.sum((ca - cb) ** 2))) < 0.11
+
+def _find_dots(board_img):
+    """Grid-independent round-dot finder. Two passes: first excluding the
+    white digit pixels (cleaner colors), then including them so a white dot
+    whose pixels are mostly number is still found; overlapping blobs dedupe."""
+    bh_, bw_ = board_img.shape[:2]
+    board_area = float(bw_ * bh_)
+    hsv = cv2.cvtColor(board_img, cv2.COLOR_BGR2HSV)
+    mask_colored = cv2.inRange(hsv, np.array([0, 95, 70]), np.array([180, 255, 255]))
+    mask_light = cv2.inRange(hsv, np.array([0, 0, 150]), np.array([180, 95, 255]))
+    mask_dot = cv2.bitwise_or(mask_colored, mask_light)
+    mask_text = cv2.inRange(hsv, np.array([0, 0, 220]), np.array([180, 30, 255]))
+    kernel = np.ones((3, 3), np.uint8)
+
+    def round_blobs(mask):
+        m = cv2.morphologyEx(mask, cv2.MORPH_OPEN, kernel)
+        cnts, _ = cv2.findContours(m, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        out = []
+        for cnt in cnts:
+            area = cv2.contourArea(cnt)
+            if area < max(150.0, board_area * 0.0004) or area > board_area * 0.06:
+                continue
+            bx, by, bw2, bh2 = cv2.boundingRect(cnt)
+            if bh2 == 0 or not (0.5 < float(bw2) / bh2 < 2.0):
+                continue
+            perim = cv2.arcLength(cnt, True)
+            circ = (4 * math.pi * area / (perim * perim)) if perim > 0 else 0.0
+            if circ < 0.45:   # dots are round; wire corners and lines are not
+                continue
+            out.append((cnt, area, (bx, by, bw2, bh2)))
+        return out
+
+    def keep_dot_scale(pl):
+        # scale-free window around the median blob: kills map junk without
+        # knowing the grid size
+        if len(pl) < 4:
+            return pl
+        med = float(np.median([a for _c, a, _r in pl]))
+        return [t for t in pl if 0.15 * med <= t[1] <= 4.0 * med]
+
+    def median_color(cnt, area):
+        blob = np.zeros((bh_, bw_), np.uint8)
+        cv2.drawContours(blob, [cnt], -1, 255, -1)
+        core = cv2.bitwise_and(blob, cv2.bitwise_not(mask_text))
+        if np.count_nonzero(core) < area * 0.2:
+            core = blob
+        core = cv2.erode(core, np.ones((5, 5), np.uint8))
+        px = board_img[core > 0]
+        if px.size == 0:
+            px = board_img[blob > 0]
+        return np.median(px, axis=0)
+
+    def overlaps(rect, rects):
+        ax, ay, aw, ah = rect
+        for bx, by, bw2, bh2 in rects:
+            if ax < bx + bw2 and bx < ax + aw and ay < by + bh2 and by < ay + ah:
+                return True
+        return False
+
+    dots = []
+    taken = []
+    for cnt, area, rect in keep_dot_scale(round_blobs(
+            cv2.bitwise_and(mask_dot, cv2.bitwise_not(mask_text)))):
+        dots.append((cnt, area, rect, median_color(cnt, area)))
+        taken.append(rect)
+    for cnt, area, rect in keep_dot_scale(round_blobs(mask_dot)):
+        if overlaps(rect, taken):
+            continue
+        dots.append((cnt, area, rect, median_color(cnt, area)))
+        taken.append(rect)
+
+    out = []
+    for cnt, area, rect, bgr in dots:
+        M = cv2.moments(cnt)
+        if M["m00"] == 0:
+            continue
+        out.append({"cx": M["m10"] / M["m00"], "cy": M["m01"] / M["m00"],
+                    "bgr": bgr, "area": area})
+    return out
+
+def _cluster_pairs(dots):
+    """First-seen greedy clustering with the calibrated matcher.
+    Returns the number of distinct pair colors."""
+    table = []
+    for d in dots:
+        pid = 0
+        for i, tab in enumerate(table):
+            if _colors_match(d["bgr"], tab):
+                pid = i + 1
+                break
+        if pid == 0:
+            table.append(d["bgr"])
+            pid = len(table)
+        d["pair"] = pid
+    return len(table)
+
+def _assign_grid(dots, k, w, h):
+    """Place dots into a k x k grid. Returns (grid, cells, err) or None.
+    Valid only with no cell collision AND every dot near its cell center -
+    that is what rejects a wrong grid size (e.g. 7x7 read over a 6x6 board)."""
+    cell_w, cell_h = w / k, h / k
+    grid = [[0] * k for _ in range(k)]
+    cells = {}
+    err = 0.0
+    lim = 0.15 * max(cell_w, cell_h)
+    for d in dots:
+        col = int(d["cx"] / cell_w)
+        row = int(d["cy"] / cell_h)
+        if not (0 <= col < k and 0 <= row < k):
+            return None
+        if (row, col) in cells:
+            return None
+        e = math.hypot(d["cx"] - (col + 0.5) * cell_w, d["cy"] - (row + 0.5) * cell_h)
+        if e > lim:
+            return None
+        cells[(row, col)] = d
+        err += e
+    for (row, col), d in cells.items():
+        grid[row][col] = d["pair"]
+    return grid, cells, err
+
+def _choose_grid(dots, w, h, grid_size):
+    """Manual size first (it wins when it fits); otherwise auto-detect among
+    4..9 and keep the best-aligned fit. Returns (k, grid, cells) or None."""
+    order = []
+    gs = int(grid_size) if grid_size else None
+    if gs and gs >= 2 and w >= gs and h >= gs:
+        order.append(gs)
+    for k in range(4, 10):
+        if k not in order and w >= k and h >= k:
+            order.append(k)
+    best = None
+    for k in order:
+        res = _assign_grid(dots, k, w, h)
+        if res is None:
+            continue
+        if k == gs:
+            return (k,) + res[:2]
+        if best is None or res[2] < best[2]:
+            best = (k,) + res[:2]
+    return best
+
+def detect_board(img, grid_size):
+    """Read the puzzle inside a screenshot of the selected area.
+
+    Returns (raw_grid, dot_coords, debug_img, geom):
+      raw_grid    2D int list, 0 = empty cell, 1..n = pair id (None on failure)
+      dot_coords  {(r, c): (px, py)} dot centers in img coordinates
+      debug_img   annotated copy of img
+      geom        dict with board offsets and cell sizes; geom["info"] carries
+                  {"dots", "board", "grid", "auto"} for the log messages
+    """
+    ih, iw = img.shape[:2]
+    mx, my = int(iw * 0.03), int(ih * 0.03)
+    candidates = _find_board(img)
+    candidates.append(((mx, my, iw - mx * 2, ih - my * 2), "margins"))
+
+    debug_img = img.copy()
+    best_fail = None   # (n_dots, geom, source) - most informative failure
+    for (x_off, y_off, w, h), source in candidates:
+        info = {"dots": 0, "board": source, "grid": None, "auto": False}
+        geom = {"x": x_off, "y": y_off, "w": w, "h": h, "info": info}
+        if w < 120 or h < 120:
+            continue
+        board_img = img[y_off:y_off + h, x_off:x_off + w]
+        dots = _find_dots(board_img)
+        info["dots"] = len(dots)
+        for d in dots:
+            px, py = int(x_off + d["cx"]), int(y_off + d["cy"])
+            col = tuple(int(v) for v in d["bgr"])
+            cv2.circle(debug_img, (px, py), 3, (0, 255, 0), -1)
+            cv2.rectangle(debug_img, (px - 6, py - 16), (px + 6, py - 4), col, -1)
+        cv2.rectangle(debug_img, (x_off, y_off), (x_off + w, y_off + h), (255, 128, 0), 2)
+        if not dots:
+            if best_fail is None or best_fail[0] < 0:
+                best_fail = (0, geom, source)
+            continue
+
+        _cluster_pairs(dots)
+        chosen = _choose_grid(dots, w, h, grid_size)
+        if chosen is None:
+            if best_fail is None or best_fail[0] < len(dots):
+                best_fail = (len(dots), geom, source)
+            continue
+
+        k, grid, cells = chosen
+        info["grid"] = k
+        info["auto"] = bool(grid_size) and k != int(grid_size)
+        cell_w, cell_h = w / k, h / k
+        geom.update({"cell_w": cell_w, "cell_h": cell_h})
+        dot_coords = {}
+        for (row, col), d in cells.items():
+            dot_coords[(row, col)] = (int(x_off + d["cx"]), int(y_off + d["cy"]))
+        for i in range(1, k):
+            cv2.line(debug_img, (x_off + int(i * cell_w), y_off),
+                     (x_off + int(i * cell_w), y_off + h), (0, 0, 255), 2)
+            cv2.line(debug_img, (x_off, y_off + int(i * cell_h)),
+                     (x_off + w, y_off + int(i * cell_h)), (0, 0, 255), 2)
+        return grid, dot_coords, debug_img, geom
+
+    if best_fail is not None:
+        return None, None, debug_img, best_fail[1]
+    return None, None, debug_img, {"x": 0, "y": 0, "w": iw, "h": ih,
+                                   "info": {"dots": 0, "board": "none",
+                                            "grid": None, "auto": False}}
+
+def cell_center(geom, r, c):
+    return (int(geom["x"] + (c + 0.5) * geom["cell_w"]),
+            int(geom["y"] + (r + 0.5) * geom["cell_h"]))
+
+def draw_solution(debug_img, solution, dot_coords, geom):
+    out = debug_img.copy()
+    palette = [(0, 255, 255), (255, 0, 255), (0, 255, 0), (255, 255, 0),
+               (0, 128, 255), (255, 0, 0), (0, 255, 128), (128, 0, 255)]
+    for pair_id, path in solution.items():
+        pts = [dot_coords[cell] if cell in dot_coords else cell_center(geom, *cell)
+               for cell in path]
+        cv2.polylines(out, [np.array(pts, np.int32)], False,
+                      palette[(pair_id - 1) % len(palette)], 3)
+    return out
+
+def route_dirs(path):
+    step = {(0, 1): "R", (0, -1): "L", (1, 0): "D", (-1, 0): "U"}
+    return " ".join(step[(r2 - r1, c2 - c1)]
+                    for (r1, c1), (r2, c2) in zip(path, path[1:]))
+
+# --- UI FOR SELECTION ---
+class ScreenSelector:
+    def __init__(self, parent, callback):
+        self.parent = parent
+        self.callback = callback
+        self.start_x = None
+        self.start_y = None
+        self.rect = None
+
+        self.top = tk.Toplevel(parent)
+        self.top.attributes("-alpha", 0.3)
+        self.top.attributes("-fullscreen", True)
+        self.top.config(cursor="cross")
+        self.top.configure(bg="black")
+
+        self.canvas = tk.Canvas(self.top, cursor="cross", bg="black", highlightthickness=0)
+        self.canvas.pack(fill="both", expand=True)
+
+        self.canvas.bind("<ButtonPress-1>", self.on_button_press)
+        self.canvas.bind("<B1-Motion>", self.on_move_press)
+        self.canvas.bind("<ButtonRelease-1>", self.on_button_release)
+
+    def on_button_press(self, event):
+        self.start_x = event.x
+        self.start_y = event.y
+        self.rect = self.canvas.create_rectangle(self.start_x, self.start_y, 1, 1, outline='red', width=3)
+
+    def on_move_press(self, event):
+        cur_x, cur_y = (event.x, event.y)
+        self.canvas.coords(self.rect, self.start_x, self.start_y, cur_x, cur_y)
+
+    def on_button_release(self, event):
+        end_x, end_y = (event.x, event.y)
+        x1, y1 = min(self.start_x, end_x), min(self.start_y, end_y)
+        x2, y2 = max(self.start_x, end_x), max(self.start_y, end_y)
+
+        self.top.destroy()
+        self.callback(x1, y1, x2, y2)
+
+# --- MAIN APPLICATION ---
+class BotApp(ctk.CTk):
+    def __init__(self):
+        super().__init__()
+        self.title("Forsaken Generator Solver (patched)")
+        self.geometry("450x650")
+
+        ctk.set_appearance_mode("dark")
+        ctk.set_default_color_theme("blue")
+
+        self.is_running = False
+        self.panic = threading.Event()
+        self.grid_size = 7  # P3: current Forsaken boards are 7x7
+        self.saved_bbox = None
+
+        self.title_label = ctk.CTkLabel(self, text="Forsaken Generator Bot", font=("Arial", 22, "bold"))
+        self.title_label.pack(pady=(20, 10))
+
+        self.status_frame = ctk.CTkFrame(self, fg_color="transparent")
+        self.status_frame.pack(pady=5)
+        self.status_label = ctk.CTkLabel(self.status_frame, text="No scheme saved", text_color="#ff5555", font=("Arial", 14, "bold"))
+        self.status_label.pack()
+
+        self.btn_select = ctk.CTkButton(self, text="1. Select Puzzle", command=self.start_selection, height=40, fg_color="#555555")
+        self.btn_select.pack(pady=10)
+
+        self.btn_solve = ctk.CTkButton(self, text="2. Solve Puzzle (F8)", command=self.solve_current, height=40, font=("Arial", 14, "bold"), fg_color="#2b712b")
+        self.btn_solve.pack(pady=5)
+
+        self.size_frame = ctk.CTkFrame(self, fg_color="transparent")
+        self.size_frame.pack(pady=5)
+        ctk.CTkLabel(self.size_frame, text="Grid Size:").pack(side="left", padx=5)
+        self.size_entry = ctk.CTkEntry(self.size_frame, width=50)
+        self.size_entry.insert(0, str(self.grid_size))
+        self.size_entry.pack(side="left")
+
+        self.auto_solve_var = ctk.StringVar(value="off")
+        self.auto_switch = ctk.CTkSwitch(self, text="Auto Solver", command=self.toggle_auto_solve, variable=self.auto_solve_var, onvalue="on", offvalue="off")
+        self.auto_switch.pack(pady=15)
+
+        self.log_box = ctk.CTkTextbox(self, width=400, height=300, font=("Consolas", 12))
+        self.log_box.pack(pady=10)
+        self.log_box.insert("0.0", "Attention:\n"
+                                    "Select the puzzle WITH the white border.\n"
+                                    "F8 = solve once. F9 = PANIC (release mouse, stop).\n"
+                                    "Auto Solver watches the selected area for a new puzzle.\n\n")
+        self.log_box.configure(state="disabled")
+
+        keyboard.add_hotkey('f8', lambda: self.after(0, self.solve_current))
+        keyboard.add_hotkey('f9', lambda: self.after(0, self._panic))  # P5
+        self.load_saved()
+
+    def log(self, message):
+        try:
+            self.after(0, self._log_ui, message)
+        except Exception:
+            pass
+
+    def _log_ui(self, message):
+        try:
+            self.log_box.configure(state="normal")
+            self.log_box.insert("end", f"> {message}\n")
+            self.log_box.see("end")
+            self.log_box.configure(state="disabled")
+        except Exception:
+            pass
+
+    def set_status(self, text, color):
+        try:
+            self.after(0, lambda: self.status_label.configure(text=text, text_color=color))
+        except Exception:
+            pass
+
+    def _panic(self):
+        self.panic.set()
+        try:
+            pydirectinput.mouseUp(button='left')
+            win32api.mouse_event(win32con.MOUSEEVENTF_LEFTUP, 0, 0, 0, 0)
+        except Exception:
+            pass
+        self.log("PANIC - mouse released, bot stopped.")
+        self.set_status("Stopped (F9)", "#ff5555")
+
+    def load_saved(self):
+        if os.path.exists(BBOX_FILE) and os.path.exists(SIZE_FILE):
+            try:
+                with open(BBOX_FILE, "r") as f:
+                    parts = f.read().split(",")
+                    self.saved_bbox = tuple(int(x) for x in parts)
+                with open(SIZE_FILE, "r") as f:
+                    self.grid_size = max(2, min(12, int(f.read().strip())))
+                    self.size_entry.delete(0, 'end')
+                    self.size_entry.insert(0, str(self.grid_size))
+            except ValueError:
+                self.log("Saved scheme file is corrupted, ignoring it.")
+                self.saved_bbox = None
+                return
+
+            if self.saved_bbox[2] > 0 and self.saved_bbox[3] > 0:
+                self.set_status("Scheme saved", "#55ff55")
+
+    def start_selection(self):
+        self.log("Select the puzzle WITH the white border.")
+        self.withdraw()
+        time.sleep(0.2)
+        ScreenSelector(self, self.on_selection_done)
+
+    def on_selection_done(self, x1, y1, x2, y2):
+        self.deiconify()
+        w, h = x2 - x1, y2 - y1
+
+        if w < 50 or h < 50:
+            self.log("Error: Selection too small.")
+            return
+
+        try:
+            size = int(self.size_entry.get())
+        except ValueError:
+            self.log("Error: grid size must be a number.")
+            return
+        self.grid_size = max(2, min(12, size))
+        self.saved_bbox = (x1, y1, w, h)
+
+        with open(BBOX_FILE, "w") as f:
+            f.write(f"{x1},{y1},{w},{h}")
+        with open(SIZE_FILE, "w") as f:
+            f.write(str(self.grid_size))
+
+        self.set_status("Scheme saved", "#55ff55")
+        self.log(f"Scheme saved: {x1}, {y1}, {w}, {h}. Grid: {self.grid_size}x{self.grid_size}")
+
+    def toggle_auto_solve(self):
+        if self.auto_solve_var.get() == "on":
+            self.panic.clear()
+            self.log("Auto Solver turned ON.")
+            self.set_status("Scanning...", "#ffaa00")
+            threading.Thread(target=self._auto_solve_loop, daemon=True).start()
+        else:
+            self.log("Auto Solver turned OFF.")
+            self.set_status("Idle", "#555555")
+
+    def _auto_solve_loop(self):
+        try:
+            while self.auto_solve_var.get() == "on":
+                if self.panic.is_set():
+                    self.log("Panic stop - Auto Solver turned off.")
+                    self.panic.clear()
+                    self.after(0, lambda: self.auto_solve_var.set("off"))
+                    break
+                if self.is_running or self.saved_bbox is None:
+                    time.sleep(0.5)
+                    continue
+
+                if self.is_puzzle_visible():
+                    self.log("Puzzle found. Starting solve.")
+                    self.solve_current()
+                    time.sleep(3.0)
+                else:
+                    time.sleep(0.5)
+        except Exception as e:
+            self.log(f"Critical error: {e}")
+            self.is_running = False
+            self.set_status("Error", "#ff5555")
+
+    def is_puzzle_visible(self):
+        """P4: needs a dark board center AND actual colored dot pixels, so a
+        dark map corner no longer triggers a solve."""
+        if self.saved_bbox is None:
+            return False
+        x, y, w, h = self.saved_bbox
+        if w <= 0 or h <= 0:
+            return False
+        try:
+            img = take_screenshot(x, y, w, h)
+            cy, cx = h // 2, w // 2
+            center = img[max(0, cy - 5):cy + 5, max(0, cx - 5):cx + 5]
+            if center.size == 0 or np.mean(center) >= 50:
+                return False
+            small = cv2.resize(img, (96, 96), interpolation=cv2.INTER_AREA)
+            hsv = cv2.cvtColor(small, cv2.COLOR_BGR2HSV)
+            colored = cv2.inRange(hsv, np.array([0, 100, 70]), np.array([180, 255, 255]))
+            return int(np.count_nonzero(colored)) > 90
+        except Exception:
+            return False
+
+    def solve_current(self):
+        if self.saved_bbox is None:
+            self.log("Error: select the puzzle area first.")
+            return
+        if self.saved_bbox[2] <= 0 or self.saved_bbox[3] <= 0:
+            self.log("Error: saved area is empty.")
+            return
+        if self.is_running: return
+
+        self.is_running = True  # P6: reset happens in _run_solve's finally only
+        self.set_status("Solving...", "#55ff55")
+        threading.Thread(target=self._run_solve, daemon=True).start()
+
+    def _run_solve(self):
+        self.log("Taking screenshot and scanning...")
+        try:
+            self.panic.clear()
+            x, y, w, h = self.saved_bbox
+            img = take_screenshot(x, y, w, h)
+
+            raw_grid, dot_coords, debug_img, geom = detect_board(img, self.grid_size)
+            info = (geom or {}).get("info", {})
+            if raw_grid is None:
+                if debug_img is not None:
+                    cv2.imwrite("debug_board.png", debug_img)
+                n = info.get("dots", 0)
+                if n == 0:
+                    self.log("No dots detected - puzzle not on screen or the "
+                             "selection misses the board. Re-select the puzzle "
+                             "WITH the white border.")
+                elif info.get("grid") is None:
+                    self.log(f"Recognition error: {n} dots found but they do not "
+                             f"fit a consistent grid (tried {self.grid_size}x{self.grid_size} "
+                             "and auto 4x4-9x9). Check the grid size setting and that "
+                             "the whole board is inside the selection.")
+                else:
+                    self.log("Board too small for detection.")
+                self.set_status("Recognition error", "#ff5555")
+                return False
+
+            self.log(f"Board located via '{info.get('board')}' bbox, "
+                     f"{info.get('dots')} dots, grid {info.get('grid')}x{info.get('grid')}.")
+            if info.get("auto"):
+                self.log(f"Grid size auto-corrected to {info['grid']}x{info['grid']} "
+                         f"(saved setting: {self.grid_size}x{self.grid_size}).")
+
+            self.log("Detected grid:")
+            for row in raw_grid:
+                self.log(str([int(v) for v in row]))
+
+            counts = {}
+            for row in raw_grid:
+                for v in row:
+                    if v != 0:
+                        counts[v] = counts.get(v, 0) + 1
+
+            bad_colors = [c for c, count in counts.items() if count != 2]
+            if bad_colors:
+                self.log(f"Recognition error. Colors {bad_colors} found not 2 times.")
+                self.set_status("Recognition error", "#ff5555")
+                cv2.imwrite("debug_board.png", debug_img)
+                return False
+
+            solve_t0 = time.time()
+            solution = FlowSolver.solve(raw_grid, time_limit=8.0)
+            if not solution:
+                self.log("Solution not found (no solution or solver timed out).")
+                self.set_status("No solution", "#ff5555")
+                cv2.imwrite("debug_board.png", debug_img)
+                return False
+            self.log(f"Solved in {time.time() - solve_t0:.2f}s. Drawing lines...")
+
+            cv2.imwrite("debug_board.png", draw_solution(debug_img, solution, dot_coords, geom))
+
+            try:
+                windows = gw.getWindowsWithTitle('Roblox')
+                if windows:
+                    windows[0].activate()
+                    time.sleep(0.2)
+            except Exception:
+                pass
+
+            for color_id, path in solution.items():
+                if self.panic.is_set():
+                    break
+                start_cell, end_cell = path[0], path[-1]
+                start_x, start_y = dot_coords.get(start_cell) or cell_center(geom, *start_cell)
+                end_x, end_y = dot_coords.get(end_cell) or cell_center(geom, *end_cell)
+
+                start_x += x + random.randint(-2, 2)
+                start_y += y + random.randint(-2, 2)
+                end_x += x + random.randint(-2, 2)
+                end_y += y + random.randint(-2, 2)
+
+                pydirectinput.mouseUp(button='left')
+                win32api.mouse_event(win32con.MOUSEEVENTF_LEFTUP, 0, 0, 0, 0)
+                time.sleep(0.02)
+
+                smooth_move(start_x, start_y)
+                time.sleep(0.02)
+
+                pydirectinput.mouseDown(button='left')
+                time.sleep(0.03)
+                pydirectinput.moveRel(random.randint(2, 4), random.randint(2, 4))
+                time.sleep(0.01)
+
+                aborted = False
+                for (r, c) in path[1:-1]:
+                    if self.panic.is_set():  # P5: stop mid-drag
+                        aborted = True
+                        break
+                    target_x, target_y = cell_center(geom, r, c)
+                    smooth_drag(target_x + x, target_y + y)
+
+                if not aborted:
+                    if self.panic.is_set():
+                        aborted = True
+                    else:
+                        smooth_drag(end_x, end_y)
+
+                pydirectinput.mouseUp(button='left')
+                win32api.mouse_event(win32con.MOUSEEVENTF_LEFTUP, 0, 0, 0, 0)
+                time.sleep(0.05)
+
+                if aborted:
+                    self.log("Drag aborted (F9) - mouse released.")
+                    break
+                self.log(f"Pair {color_id}: {route_dirs(path)}")
+
+            if self.panic.is_set():
+                self.set_status("Stopped (F9)", "#ff5555")
+            else:
+                self.log("Done.")
+                self.set_status("Done", "#55ff55")
+            return True
+        except Exception as e:
+            self.log(f"Error: {e}")
+            self.set_status("Error", "#ff5555")
+            return False
+        finally:
+            self.is_running = False
+
+if __name__ == "__main__":
+    app = BotApp()
+    app.mainloop()
