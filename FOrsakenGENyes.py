@@ -196,7 +196,7 @@ class BotApp(ctk.CTk):
         self.grid_size = 6
         self.saved_bbox = None
 
-        self.title_label = ctk.CTkLabel(self, text="Flow Free Generator Bot", font=("Arial", 22, "bold"))
+        self.title_label = ctk.CTkLabel(self, text="generator solver 3000", font=("Arial", 22, "bold"))
         self.title_label.pack(pady=(20, 10))
 
         self.status_frame = ctk.CTkFrame(self, fg_color="transparent")
