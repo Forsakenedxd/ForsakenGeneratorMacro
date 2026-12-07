@@ -458,34 +458,143 @@ def _cluster_pairs(dots):
         d["pair"] = pid
     return len(table)
 
+def _fit_axis(vals, k, extent):
+    """RANSAC grid fit for one axis: hypothesise (origin, pitch) from pairs of
+    dot coordinates so the grid follows the dots, not the board bbox. A bbox
+    padded with the art around the board is ~8% oversized, which pushed the
+    uniform division up to 30px off at the outer columns (real failure:
+    '14 dots found but they do not fit a consistent grid' on a perfect board).
+    Returns (origin, pitch, inliers, sse) of the best hypothesis or None."""
+    n = len(vals)
+    if n < 2 or k < 2:
+        return None
+    vals = sorted(vals)   # dots arrive in contour order; pairs need ascending
+    min_pitch = 20.0   # blobs are >= ~14px wide, so two dot centers never sit closer
+    pitches = set()
+    for i in range(n):
+        for j in range(i + 1, n):
+            d = vals[j] - vals[i]
+            if d < min_pitch:
+                continue
+            for m in range(1, k):   # d spans m pitch steps between two dots
+                p = d / m
+                if min_pitch <= p <= extent * 1.05:
+                    pitches.add(round(p * 2.0) / 2.0)
+    best = None
+    for p in sorted(pitches):
+        tol = max(6.0, 0.22 * p)
+        target = (extent - k * p) / 2.0   # origin if the grid is centered in the bbox
+        origins = set()
+        for v in vals:
+            for idx in range(k):
+                o = v - (idx + 0.5) * p
+                # the fitted grid must sit ON the board: keep o within ~10%
+                # padding of the board bbox
+                if o < -0.10 * extent or o + k * p > extent * 1.10:
+                    continue
+                origins.add(round(o * 2.0) / 2.0)
+        for o in origins:
+            inl, sse = 0, 0.0
+            for v in vals:
+                idx = int(round((v - o) / p - 0.5))
+                if 0 <= idx < k:
+                    e = abs(v - (o + (idx + 0.5) * p))
+                    if e <= tol:
+                        inl += 1
+                        sse += e * e
+            asym = abs(o - target)
+            # origins one full pitch apart fit equally well (grid shifted a
+            # column), so equal-inlier hypotheses are decided by how centered
+            # the grid sits in the board bbox - the board frame (dark interior
+            # / white ring) is centered on the grid by construction
+            if inl >= max(3, n - 2) and (best is None or (inl, -asym, -sse) > (best[2], -best[4], -best[3])):
+                best = (o, p, inl, sse, asym)
+                if inl == n and asym < 2.0:
+                    return best   # perfect and board-centered: cannot be beaten
+    return best
+
 def _assign_grid(dots, k, w, h):
-    """Place dots into a k x k grid. Returns (grid, cells, err) or None.
-    Valid only with no cell collision AND every dot near its cell center -
-    that is what rejects a wrong grid size (e.g. 7x7 read over a 6x6 board)."""
+    """Place dots into a k x k grid. Returns (grid, cells, err, margin, asym,
+    fit) or None, with fit = (ox, oy, cell_w, cell_h) in bbox coordinates so
+    cell_center() maps cells to the REAL fitted grid, not the bbox division.
+    Fast path: uniform division of the board bbox (unchanged; exact when the
+    bbox is the real grid area). Fallback: fit origin+pitch to the dot cloud
+    (up to 2 junk dots dropped), so a bbox padded with surrounding art can not
+    skew the grid. margin = unused edge rows/cols (a true k board has dots
+    reaching its edges), asym = how far the fitted grid sits from the center
+    of the board bbox - together these reject a wrong grid size (e.g. 7x7
+    read over a 6x6 board)."""
     cell_w, cell_h = w / k, h / k
-    grid = [[0] * k for _ in range(k)]
-    cells = {}
-    err = 0.0
     lim = 0.15 * max(cell_w, cell_h)
+    cells, err, asym = {}, 0.0, 0.0
+    ok = True
     for d in dots:
         col = int(d["cx"] / cell_w)
         row = int(d["cy"] / cell_h)
         if not (0 <= col < k and 0 <= row < k):
-            return None
+            ok = False
+            break
         if (row, col) in cells:
-            return None
+            ok = False
+            break
         e = math.hypot(d["cx"] - (col + 0.5) * cell_w, d["cy"] - (row + 0.5) * cell_h)
         if e > lim:
-            return None
+            ok = False
+            break
         cells[(row, col)] = d
         err += e
+
+    if ok:
+        fit = (0.0, 0.0, cell_w, cell_h)
+    else:
+        # fallback: derive the grid from the dots themselves
+        fx = _fit_axis([d["cx"] for d in dots], k, w)
+        fy = _fit_axis([d["cy"] for d in dots], k, h)
+        if fx is None or fy is None:
+            return None
+        ox, px = fx[0], fx[1]
+        oy, py = fy[0], fy[1]
+        lim2 = max(6.0, 0.30 * min(px, py))
+        scored = []
+        for d in dots:
+            col = int(round((d["cx"] - ox) / px - 0.5))
+            row = int(round((d["cy"] - oy) / py - 0.5))
+            if not (0 <= col < k and 0 <= row < k):
+                continue
+            e = math.hypot(d["cx"] - (ox + (col + 0.5) * px),
+                           d["cy"] - (oy + (row + 0.5) * py))
+            if e <= lim2:
+                scored.append((e, row, col, d))
+        scored.sort(key=lambda t: t[0])   # closest to a center first
+        if len(scored) < max(4, len(dots) - 2):
+            return None
+        cells, err = {}, 0.0
+        for e, row, col, d in scored:
+            if (row, col) in cells:
+                continue   # keep the closer dot, drop the duplicate
+            cells[(row, col)] = d
+            err += e
+        if len(cells) < max(4, len(dots) - 2):
+            return None
+        asym = fx[4] + fy[4]
+        fit = (ox, oy, px, py)
+
+    cols = sorted({c for (_r, c) in cells})
+    rows = sorted({r for (r, _c) in cells})
+    margin = cols[0] + (k - 1 - cols[-1]) + rows[0] + (k - 1 - rows[-1])
+    grid = [[0] * k for _ in range(k)]
     for (row, col), d in cells.items():
         grid[row][col] = d["pair"]
-    return grid, cells, err
+    return grid, cells, err, margin, asym, fit
 
 def _choose_grid(dots, w, h, grid_size):
-    """Manual size first (it wins when it fits); otherwise auto-detect among
-    4..9 and keep the best-aligned fit. Returns (k, grid, cells) or None."""
+    """Score every grid size (manual size first in the tie-break) and keep the
+    best-aligned fit. Order: fewest dots dropped (a squished wrong-size fit
+    must discard or mismeasure dots), then smallest total error, then the grid
+    most centered in the board bbox (splits same-pitch fits one pitch apart),
+    then fewest unused edge rows/cols. Scoring all sizes (instead of letting
+    the manual size hard-win) is what makes the dot-cloud fallback safe when
+    the saved size is wrong for the board. Returns (k, grid, cells, fit)."""
     order = []
     gs = int(grid_size) if grid_size else None
     if gs and gs >= 2 and w >= gs and h >= gs:
@@ -498,11 +607,11 @@ def _choose_grid(dots, w, h, grid_size):
         res = _assign_grid(dots, k, w, h)
         if res is None:
             continue
-        if k == gs:
-            return (k,) + res[:2]
-        if best is None or res[2] < best[2]:
-            best = (k,) + res[:2]
-    return best
+        drops = len(dots) - len(res[1])
+        key = (drops, res[2], res[4], res[3], 0 if k == gs else 1)
+        if best is None or key < best[0]:
+            best = (key, (k, res[0], res[1], res[5]))
+    return best[1] if best else None
 
 def detect_board(img, grid_size):
     """Read the puzzle inside a screenshot of the selected area.
@@ -547,19 +656,19 @@ def detect_board(img, grid_size):
                 best_fail = (len(dots), geom, source)
             continue
 
-        k, grid, cells = chosen
+        k, grid, cells, fit = chosen
         info["grid"] = k
         info["auto"] = bool(grid_size) and k != int(grid_size)
-        cell_w, cell_h = w / k, h / k
-        geom.update({"cell_w": cell_w, "cell_h": cell_h})
+        ox_f, oy_f, cell_w, cell_h = fit
+        geom.update({"ox": ox_f, "oy": oy_f, "cell_w": cell_w, "cell_h": cell_h})
         dot_coords = {}
         for (row, col), d in cells.items():
             dot_coords[(row, col)] = (int(x_off + d["cx"]), int(y_off + d["cy"]))
         for i in range(1, k):
-            cv2.line(debug_img, (x_off + int(i * cell_w), y_off),
-                     (x_off + int(i * cell_w), y_off + h), (0, 0, 255), 2)
-            cv2.line(debug_img, (x_off, y_off + int(i * cell_h)),
-                     (x_off + w, y_off + int(i * cell_h)), (0, 0, 255), 2)
+            cv2.line(debug_img, (x_off + int(ox_f + i * cell_w), y_off),
+                     (x_off + int(ox_f + i * cell_w), y_off + h), (0, 0, 255), 2)
+            cv2.line(debug_img, (x_off, y_off + int(oy_f + i * cell_h)),
+                     (x_off + w, y_off + int(oy_f + i * cell_h)), (0, 0, 255), 2)
         return grid, dot_coords, debug_img, geom
 
     if best_fail is not None:
@@ -569,8 +678,8 @@ def detect_board(img, grid_size):
                                             "grid": None, "auto": False}}
 
 def cell_center(geom, r, c):
-    return (int(geom["x"] + (c + 0.5) * geom["cell_w"]),
-            int(geom["y"] + (r + 0.5) * geom["cell_h"]))
+    return (int(geom["x"] + geom.get("ox", 0.0) + (c + 0.5) * geom["cell_w"]),
+            int(geom["y"] + geom.get("oy", 0.0) + (r + 0.5) * geom["cell_h"]))
 
 def draw_solution(debug_img, solution, dot_coords, geom):
     out = debug_img.copy()
