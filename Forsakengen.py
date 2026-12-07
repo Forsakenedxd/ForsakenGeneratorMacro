@@ -27,6 +27,38 @@ sys.setrecursionlimit(10000)
 BBOX_FILE = "saved_bbox.txt"
 SIZE_FILE = "saved_size.txt"
 
+# --- OFFICIAL PALETTE (new AZURE .rbxl, FlowGame Settings.Colors, RGB) ---
+# Snapping measured dot colors to these before pairing removes vignette/AA
+# jitter: same pair snaps to the same entry, different pairs stay apart
+# (their palette entries are the generator's ">= 75 RGB apart" rule).
+GAME_PALETTE_RGB = [
+    (217, 16, 43),    # red
+    (16, 217, 16),    # green
+    (16, 66, 217),    # blue
+    (222, 180, 65),   # gold
+    (199, 9, 189),    # purple
+    (217, 111, 1),    # orange
+    (255, 234, 208),  # cream/white
+    (247, 111, 142),  # pink
+    (90, 210, 244),   # cyan
+    (62, 0, 156),     # violet (deep purple)
+]
+GAME_PALETTE_BGR = np.array([(b, g, r) for (r, g, b) in GAME_PALETTE_RGB],
+                            dtype=float)
+PALETTE_SNAP_MAX = 60.0  # closest different official pair ~101 RGB apart
+
+
+def _snap_to_palette(bgr):
+    """Return the official palette entry for a measured dot color, or the
+    measurement itself if nothing is close enough (unknown color still
+    clusters by the generic matcher)."""
+    v = np.asarray(bgr, float)
+    d = np.sqrt(np.sum((GAME_PALETTE_BGR - v) ** 2, axis=1))
+    i = int(np.argmin(d))
+    if float(d[i]) <= PALETTE_SNAP_MAX:
+        return GAME_PALETTE_BGR[i]
+    return v
+
 # --- FAST SCREENSHOT ---
 sct = mss.MSS()
 
@@ -443,10 +475,13 @@ def _find_dots(board_img):
     return out
 
 def _cluster_pairs(dots):
-    """First-seen greedy clustering with the calibrated matcher.
+    """First-seen greedy clustering with the calibrated matcher. Measured
+    colors are snapped to the official Settings.Colors palette first (P12),
+    so render jitter can't split one pair or merge look-alike pairs.
     Returns the number of distinct pair colors."""
     table = []
     for d in dots:
+        d["bgr"] = _snap_to_palette(d["bgr"])
         pid = 0
         for i, tab in enumerate(table):
             if _colors_match(d["bgr"], tab):
