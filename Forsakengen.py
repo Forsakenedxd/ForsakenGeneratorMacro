@@ -36,6 +36,15 @@ def take_screenshot(x, y, w, h):
     return np.array(sct_img)[:, :, :3]
 
 # --- MOVEMENT ---
+# P10: drag speed tunables. Roblox samples the cursor ~every 16ms (60 FPS);
+# gliding through a cell faster than that can skip it (the game never sees
+# the cursor inside the cell and the path breaks). Small steps + a short
+# dwell on each cell center guarantee every cell gets registered.
+# Tuned to ~70ms per cell: DRAG_SETTLE must stay above one frame (~17ms).
+DRAG_STEP = 6              # px per micro-step inside a drag
+DRAG_STEP_DELAY = 0.003    # seconds between micro-steps
+DRAG_SETTLE = 0.025        # dwell on each cell center, seconds
+
 def smooth_move(target_x, target_y):
     start_x, start_y = win32api.GetCursorPos()
     dist = max(abs(target_x - start_x), abs(target_y - start_y))
@@ -48,16 +57,20 @@ def smooth_move(target_x, target_y):
         time.sleep(0.001)
     win32api.SetCursorPos((target_x, target_y))
 
-def smooth_drag(target_x, target_y):
+def smooth_drag(target_x, target_y, abort_check=None):
     start_x, start_y = win32api.GetCursorPos()
     dist = max(abs(target_x - start_x), abs(target_y - start_y))
     if dist == 0: return
-    steps = max(10, int(dist / 8))
+    steps = max(10, int(dist / DRAG_STEP))
     step_x = (target_x - start_x) / steps
     step_y = (target_y - start_y) / steps
     for _ in range(steps):
+        if abort_check and abort_check():   # P5: stop mid-glide instantly
+            return
         pydirectinput.moveRel(int(step_x), int(step_y))
-        time.sleep(0.002)
+        time.sleep(DRAG_STEP_DELAY)
+    if abort_check and abort_check():
+        return
     win32api.SetCursorPos((target_x, target_y))
 
 # --- SOLVER (P1: head-driven pruned DFS, returns real ordered paths) ---
@@ -618,7 +631,7 @@ class ScreenSelector:
 class BotApp(ctk.CTk):
     def __init__(self):
         super().__init__()
-        self.title("Forsaken Generator Solver (patched)")
+        self.title("Generator Solver 3000")
         self.geometry("450x650")
 
         ctk.set_appearance_mode("dark")
@@ -629,7 +642,7 @@ class BotApp(ctk.CTk):
         self.grid_size = 7  # P3: current Forsaken boards are 7x7
         self.saved_bbox = None
 
-        self.title_label = ctk.CTkLabel(self, text="Forsaken Generator Bot", font=("Arial", 22, "bold"))
+        self.title_label = ctk.CTkLabel(self, text="Generator Solver 3000", font=("Arial", 22, "bold"))
         self.title_label.pack(pady=(20, 10))
 
         self.status_frame = ctk.CTkFrame(self, fg_color="transparent")
@@ -911,13 +924,17 @@ class BotApp(ctk.CTk):
                         aborted = True
                         break
                     target_x, target_y = cell_center(geom, r, c)
-                    smooth_drag(target_x + x, target_y + y)
+                    # P10: abort_check stops the glide itself on F9; the dwell
+                    # makes the game register this cell before moving on
+                    smooth_drag(target_x + x, target_y + y, self.panic.is_set)
+                    time.sleep(DRAG_SETTLE)
 
                 if not aborted:
                     if self.panic.is_set():
                         aborted = True
                     else:
-                        smooth_drag(end_x, end_y)
+                        smooth_drag(end_x, end_y, self.panic.is_set)
+                        time.sleep(DRAG_SETTLE)
 
                 pydirectinput.mouseUp(button='left')
                 win32api.mouse_event(win32con.MOUSEEVENTF_LEFTUP, 0, 0, 0, 0)
