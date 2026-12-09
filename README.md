@@ -24,7 +24,7 @@ cd ForsakenGeneratorMacro
 ```
 then this:
 ```
-pip install -r requirements.txt
+pip install opencv-python numpy pyautogui pydirectinput customtkinter pywin32 keyboard pygetwindow mss
 python Forsakengen.py
 ```
 ![howitlookslikeyes](https://github.com/Forsakenedxd/ForsakenGeneratorMacro/blob/3935a3f8b215ec7f984d9c7e1f96957cc494f34d/image.png?raw=true)
