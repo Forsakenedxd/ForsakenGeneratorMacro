@@ -27,10 +27,7 @@ sys.setrecursionlimit(10000)
 BBOX_FILE = "saved_bbox.txt"
 SIZE_FILE = "saved_size.txt"
 
-# --- OFFICIAL PALETTE (new AZURE .rbxl, FlowGame Settings.Colors, RGB) ---
-# Snapping measured dot colors to these before pairing removes vignette/AA
-# jitter: same pair snaps to the same entry, different pairs stay apart
-# (their palette entries are the generator's ">= 75 RGB apart" rule).
+#yes=true
 GAME_PALETTE_RGB = [
     (217, 16, 43),    # red
     (16, 217, 16),    # green
