@@ -18,6 +18,7 @@ what it got:
 5. heres command to install it all: pip install opencv-python numpy pyautogui pydirectinput customtkinter pywin32 keyboard pygetwindow mss
 
 #INSTALL WITH GIT
+
 git clone https://github.com/Forsakenedxd/ForsakenGeneratorMacro.git
 cd ForsakenGeneratorMacro
 
