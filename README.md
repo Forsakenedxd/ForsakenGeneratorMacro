@@ -16,7 +16,7 @@ what it got:
 3. type in cmd this: python flow_bot.py
 4. if u got error u need to install: opencv-python numpy pyautogui pydirectinput customtkinter pywin32 keyboard pygetwindow, mss
 5. heres command to install it all: pip install opencv-python numpy pyautogui pydirectinput customtkinter pywin32 keyboard pygetwindow mss
-6. If u wanna with git use this:
+
 #INSTALL WITH GIT
 git clone https://github.com/Forsakenedxd/ForsakenGeneratorMacro.git
 cd ForsakenGeneratorMacro
