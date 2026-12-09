@@ -1,0 +1,1 @@
+opencv-python numpy pyautogui pydirectinput customtkinter pywin32 keyboard pygetwindow mss
