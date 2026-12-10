@@ -1125,6 +1125,18 @@ UPDATE_PROGRAM_URL = ("https://raw.githubusercontent.com/Forsakenedxd/"
 UPDATE_VERSION_FILE = "version.txt"
 UPDATE_PATH_FILE = "update_path.txt"
 UPDATE_TMP_NAME = "Forsakengen_selfupdate_tmp"
+UPDATE_LOG_FILE = "Forsakengen_update_log.txt"
+
+
+def _upd_log(msg):
+    """Append to a log in %TEMP% — update runs are invisible, so failures
+    must not be silent."""
+    try:
+        with open(os.path.join(tempfile.gettempdir(), UPDATE_LOG_FILE),
+                  "a", encoding="utf-8") as f:
+            f.write("[%.1f] %s\n" % (time.time() % 100000, msg))
+    except OSError:
+        pass
 
 
 def _upd_app_path():
@@ -1166,52 +1178,115 @@ def _upd_ensure_local():
     return local
 
 
+def _upd_pid_alive(pid):
+    """Non-lethal process check (os.kill(pid, 0) TERMINATES on Windows)."""
+    if pid <= 0:
+        return False
+    if sys.platform == "win32":
+        try:
+            import ctypes
+            handle = ctypes.windll.kernel32.OpenProcess(
+                0x1000, False, int(pid))   # PROCESS_QUERY_LIMITED_INFORMATION
+            if not handle:
+                return False
+            ctypes.windll.kernel32.CloseHandle(handle)
+            return True
+        except Exception:
+            return False
+    try:
+        os.kill(int(pid), 0)
+        return True
+    except OSError:
+        return False
+
+
+def _upd_silent_kwargs():
+    """Popen kwargs: fully background — no console window, no output."""
+    kw = {"close_fds": True,
+          "stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL,
+          "stdin": subprocess.DEVNULL}
+    if sys.platform == "win32":
+        kw["creationflags"] = getattr(subprocess, "DETACHED_PROCESS", 0) | \
+                              getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        try:
+            si = subprocess.STARTUPINFO()
+            si.dwFlags |= subprocess.STARTF_USESHOWWINDOW    # SW_HIDE
+            si.wShowWindow = 0
+            kw["startupinfo"] = si
+        except Exception:
+            pass
+    return kw
+
+
 def _upd_stage2(record_file):
-    """Runs detached from %TEMP%: replace the macro, refresh version.txt."""
+    """Wrapper: any crash in the background updater is logged, never lost."""
+    try:
+        return _upd_stage2_inner(record_file)
+    except Exception:
+        import traceback
+        _upd_log("stage2 crashed: " + traceback.format_exc().replace("\n", " | "))
+
+
+def _upd_stage2_inner(record_file):
+    """Runs detached from %TEMP%. Reads update_path.txt (line 0: full path
+    of the original program) and then: 1) deletes the old macro file,
+    2) downloads the new solver from the repo, 3) renames it to the
+    original name, 4) rewrites version.txt and starts the macro."""
     try:
         with open(record_file, "r", encoding="utf-8") as f:
             lines = f.read().splitlines()
-        install = lines[1]
+        target = lines[0]                          # THE macro, not this temp copy
+        install = lines[1] if len(lines) > 1 else os.path.dirname(target)
         new_version = lines[2].strip() if len(lines) > 2 else ""
-        parent = int(lines[3]) if len(lines) > 3 and lines[3].isdigit() else 0
-    except (OSError, IndexError):
+        parent = int(lines[3]) if len(lines) > 3 and lines[3].strip().isdigit() else 0
+    except (OSError, IndexError, ValueError):
+        _upd_log("stage2: bad record file %r" % record_file)
         return
-    deadline = time.time() + 30.0
-    while parent > 0 and time.time() < deadline:   # parent must exit first
-        try:
-            os.kill(parent, 0)
-            time.sleep(0.4)
-        except OSError:
-            break
-    target = os.path.join(install, os.path.basename(_upd_app_path()))
-    backup = target + ".bak"
+    _upd_log("stage2: target=%s version=%s" % (target, new_version))
+    deadline = time.time() + 30.0                  # wait for parent to exit
+    while _upd_pid_alive(parent) and time.time() < deadline:
+        time.sleep(0.4)
+    staged = target + ".new"                       # download first ...
     try:
-        if os.path.exists(target):
-            if os.path.exists(backup):
-                os.remove(backup)
-            os.replace(target, backup)
         data = urllib.request.urlopen(urllib.request.Request(
             UPDATE_PROGRAM_URL, headers={
                 "User-Agent": "ForsakengenUpdate/1.0"}), timeout=30).read()
-        with open(target, "wb") as f:
+        with open(staged, "wb") as f:
             f.write(data)
+        # ... then delete the old file and take its name, so a failed
+        # download can never leave the user with nothing
+        if os.path.exists(target):
+            os.remove(target)
+        os.replace(staged, target)
         if new_version:
-            with open(_upd_version_path(), "w", encoding="utf-8") as f:
+            with open(os.path.join(install, UPDATE_VERSION_FILE), "w",
+                      encoding="utf-8") as f:
                 f.write(new_version)
-    except Exception:
-        if not os.path.exists(target) and os.path.exists(backup):
-            os.replace(backup, target)   # never leave the user with nothing
-        return
+    except Exception as exc:
+        _upd_log("stage2: download/replace failed: %r" % exc)
+        try:
+            os.remove(staged)
+        except OSError:
+            pass
+        return                                     # old file is still in place
+    _upd_log("stage2: replaced %s, version.txt updated" % target)
     try:
-        os.remove(record_file)
+        os.remove(record_file)                     # path file no longer needed
     except OSError:
         pass
     exe = shutil.which("pythonw") or shutil.which("python")
     if exe:
         try:
-            subprocess.Popen([exe, target], cwd=install)
+            subprocess.Popen([exe, target], cwd=install,
+                             **_upd_silent_kwargs())   # 4) start it silently
         except Exception:
             pass
+    try:                                           # clean up our temp copy
+        own = os.path.abspath(__file__)
+        if os.path.basename(own).startswith(UPDATE_TMP_NAME):
+            os.remove(own)
+    except OSError:
+        pass
 
 
 def _upd_apply(new_version):
@@ -1222,6 +1297,7 @@ def _upd_apply(new_version):
     with open(record, "w", encoding="utf-8") as f:
         f.write("\n".join([app, os.path.dirname(app), new_version,
                            str(os.getpid())]))
+    _upd_log("apply: record=%s app=%s" % (record, app))
     if getattr(sys, "frozen", False):
         suffix = ".exe" if sys.platform == "win32" else ""
         temp_copy = os.path.join(tempfile.gettempdir(), UPDATE_TMP_NAME + suffix)
@@ -1234,8 +1310,7 @@ def _upd_apply(new_version):
         launcher = [sys.executable, temp_copy]
         args = ["--apply", str(os.getpid()), record]
     subprocess.Popen(launcher + args, cwd=tempfile.gettempdir(),
-                     close_fds=True,
-                     creationflags=getattr(subprocess, "DETACHED_PROCESS", 0))
+                     **_upd_silent_kwargs())
     time.sleep(0.8)          # give the copy time to read the record
     os._exit(0)
 
@@ -1265,7 +1340,8 @@ def _upd_check_in_bg(root):
 if __name__ == "__main__":
     if "--apply" in sys.argv:
         _i = sys.argv.index("--apply")
-        _upd_stage2(sys.argv[_i + 1])
+        # argv = [--apply, PARENT_PID, RECORD_PATH] -> the record is at +2
+        _upd_stage2(sys.argv[_i + 2] if len(sys.argv) > _i + 2 else "")
         sys.exit(0)
     app = BotApp()
     threading.Thread(target=_upd_check_in_bg, args=(app,), daemon=True).start()
