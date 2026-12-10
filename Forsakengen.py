@@ -9,6 +9,7 @@ import math
 import threading
 from collections import deque
 import tkinter as tk
+from tkinter import messagebox
 import customtkinter as ctk
 import pygetwindow as gw
 import pydirectinput
@@ -16,6 +17,10 @@ import win32api
 import win32con
 import keyboard
 import mss
+import shutil
+import tempfile
+import subprocess
+import urllib.request
 
 pyautogui.FAILSAFE = False
 pydirectinput.FAILSAFE = False
@@ -27,7 +32,10 @@ sys.setrecursionlimit(10000)
 BBOX_FILE = "saved_bbox.txt"
 SIZE_FILE = "saved_size.txt"
 
-#yes=true
+# --- OFFICIAL PALETTE (new AZURE .rbxl, FlowGame Settings.Colors, RGB) ---
+# Snapping measured dot colors to these before pairing removes vignette/AA
+# jitter: same pair snaps to the same entry, different pairs stay apart
+# (their palette entries are the generator's ">= 75 RGB apart" rule).
 GAME_PALETTE_RGB = [
     (217, 16, 43),    # red
     (16, 217, 16),    # green
@@ -1099,6 +1107,166 @@ class BotApp(ctk.CTk):
         finally:
             self.is_running = False
 
+
+# --- SELF-UPDATER (built-in, P13) ------------------------------------------
+# Every start: fetch version.real from the repo, compare strictly (even one
+# letter counts) with version.txt next to this program. version.txt is
+# created on first open with the then-current version and never changes by
+# itself; only a successful update rewrites it. On mismatch the GUI asks
+# "New version detected..."; only on yes: record our path into %TEMP%,
+# copy this file to %TEMP% as a detached stage-2 updater, exit. Stage 2
+# waits for this process, renames the old file to .bak, downloads the new
+# build from the repo, rewrites version.txt and restarts the macro.
+
+UPDATE_VERSION_URL = ("https://raw.githubusercontent.com/Forsakenedxd/"
+                      "ForsakenGeneratorMacro/main/version.real")
+UPDATE_PROGRAM_URL = ("https://raw.githubusercontent.com/Forsakenedxd/"
+                      "ForsakenGeneratorMacro/main/Forsakengen.py")
+UPDATE_VERSION_FILE = "version.txt"
+UPDATE_PATH_FILE = "update_path.txt"
+UPDATE_TMP_NAME = "Forsakengen_selfupdate_tmp"
+
+
+def _upd_app_path():
+    if getattr(sys, "frozen", False):
+        return os.path.abspath(sys.executable)
+    return os.path.abspath(__file__)
+
+
+def _upd_fetch_text(url):
+    req = urllib.request.Request(
+        url, headers={"User-Agent": "ForsakengenUpdate/1.0"})
+    with urllib.request.urlopen(req, timeout=10) as resp:
+        return resp.read().decode("utf-8", "replace").strip()
+
+
+def _upd_version_path():
+    return os.path.join(os.path.dirname(_upd_app_path()), UPDATE_VERSION_FILE)
+
+
+def _upd_ensure_local():
+    """version.txt: created on first open only, read afterwards."""
+    path = _upd_version_path()
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            local = f.read().strip()
+        if local:
+            return local
+    except OSError:
+        pass
+    try:
+        local = _upd_fetch_text(UPDATE_VERSION_URL)
+    except Exception:
+        return None
+    try:
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(local)
+    except OSError:
+        pass
+    return local
+
+
+def _upd_stage2(record_file):
+    """Runs detached from %TEMP%: replace the macro, refresh version.txt."""
+    try:
+        with open(record_file, "r", encoding="utf-8") as f:
+            lines = f.read().splitlines()
+        install = lines[1]
+        new_version = lines[2].strip() if len(lines) > 2 else ""
+        parent = int(lines[3]) if len(lines) > 3 and lines[3].isdigit() else 0
+    except (OSError, IndexError):
+        return
+    deadline = time.time() + 30.0
+    while parent > 0 and time.time() < deadline:   # parent must exit first
+        try:
+            os.kill(parent, 0)
+            time.sleep(0.4)
+        except OSError:
+            break
+    target = os.path.join(install, os.path.basename(_upd_app_path()))
+    backup = target + ".bak"
+    try:
+        if os.path.exists(target):
+            if os.path.exists(backup):
+                os.remove(backup)
+            os.replace(target, backup)
+        data = urllib.request.urlopen(urllib.request.Request(
+            UPDATE_PROGRAM_URL, headers={
+                "User-Agent": "ForsakengenUpdate/1.0"}), timeout=30).read()
+        with open(target, "wb") as f:
+            f.write(data)
+        if new_version:
+            with open(_upd_version_path(), "w", encoding="utf-8") as f:
+                f.write(new_version)
+    except Exception:
+        if not os.path.exists(target) and os.path.exists(backup):
+            os.replace(backup, target)   # never leave the user with nothing
+        return
+    try:
+        os.remove(record_file)
+    except OSError:
+        pass
+    exe = shutil.which("pythonw") or shutil.which("python")
+    if exe:
+        try:
+            subprocess.Popen([exe, target], cwd=install)
+        except Exception:
+            pass
+
+
+def _upd_apply(new_version):
+    """User said yes: record path, spawn the temp copy, exit so the old
+    file is unlocked."""
+    app = _upd_app_path()
+    record = os.path.join(tempfile.gettempdir(), UPDATE_PATH_FILE)
+    with open(record, "w", encoding="utf-8") as f:
+        f.write("\n".join([app, os.path.dirname(app), new_version,
+                           str(os.getpid())]))
+    if getattr(sys, "frozen", False):
+        suffix = ".exe" if sys.platform == "win32" else ""
+        temp_copy = os.path.join(tempfile.gettempdir(), UPDATE_TMP_NAME + suffix)
+        shutil.copyfile(sys.executable, temp_copy)
+        launcher = [temp_copy]
+        args = ["--apply", str(os.getpid()), record]
+    else:
+        temp_copy = os.path.join(tempfile.gettempdir(), UPDATE_TMP_NAME + ".py")
+        shutil.copyfile(os.path.abspath(__file__), temp_copy)
+        launcher = [sys.executable, temp_copy]
+        args = ["--apply", str(os.getpid()), record]
+    subprocess.Popen(launcher + args, cwd=tempfile.gettempdir(),
+                     close_fds=True,
+                     creationflags=getattr(subprocess, "DETACHED_PROCESS", 0))
+    time.sleep(0.8)          # give the copy time to read the record
+    os._exit(0)
+
+
+def _upd_check_in_bg(root):
+    """Worker thread: strict compare, then ask on the GUI thread."""
+    local = _upd_ensure_local()
+    try:
+        remote = _upd_fetch_text(UPDATE_VERSION_URL)
+    except Exception:
+        return                      # offline: silently skip this start
+    if local is not None and remote == local:
+        return
+    def ask():
+        if messagebox.askyesno(
+                "Forsakengen Update",
+                "New version detected. Do you want to update it?\n\n"
+                "Update %s is available. (installed: %s)" %
+                (remote, local or "unknown")):
+            _upd_apply(remote)
+    try:
+        root.after(0, ask)
+    except Exception:
+        pass
+
+
 if __name__ == "__main__":
+    if "--apply" in sys.argv:
+        _i = sys.argv.index("--apply")
+        _upd_stage2(sys.argv[_i + 1])
+        sys.exit(0)
     app = BotApp()
+    threading.Thread(target=_upd_check_in_bg, args=(app,), daemon=True).start()
     app.mainloop()
