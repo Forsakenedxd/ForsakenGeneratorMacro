@@ -1,0 +1,462 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>solver3000 — Forsaken generator solver</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800;900&family=JetBrains+Mono:wght@400;600&display=swap" rel="stylesheet">
+<style>
+  :root{
+    --bg:#020204; --txt:#f4f5f7; --mut:#8b90a0; --line:rgba(255,255,255,.07);
+    --acc:#3b63fa; --acc-soft:#6d8bff; --ok:#4ade80; --err:#ff5566; --warn:#ffb347;
+    --rad:20px;
+  }
+  *{margin:0;padding:0;box-sizing:border-box}
+  html{scroll-behavior:smooth}
+  body{background:var(--bg);color:var(--txt);font:16px/1.6 "Inter",-apple-system,"SF Pro Display","Segoe UI",Roboto,sans-serif;-webkit-font-smoothing:antialiased;overflow-x:hidden}
+  a{color:inherit;text-decoration:none}
+  :focus-visible{outline:2px solid var(--acc-soft);outline-offset:3px;border-radius:8px}
+  ::selection{background:rgba(59,99,250,.45)}
+  .wrap{max-width:1160px;margin:0 auto;padding:0 clamp(16px,4vw,32px)}
+
+  /* film grain over everything */
+  body::after{content:"";position:fixed;inset:0;z-index:9998;pointer-events:none;opacity:.05;mix-blend-mode:overlay;
+    background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='160' height='160'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.85' numOctaves='2' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)'/%3E%3C/svg%3E")}
+
+  .pill{display:inline-flex;align-items:center;gap:9px;padding:14px 30px;border-radius:999px;font-weight:600;font-size:15px;letter-spacing:-.01em;transition:transform .18s cubic-bezier(.2,.8,.2,1),background .2s,box-shadow .2s;white-space:nowrap;cursor:pointer;border:none;font-family:inherit}
+  .pill:hover{transform:translateY(-2px)}
+  .pill--w{background:#fff;color:#050508;box-shadow:0 8px 30px rgba(255,255,255,.12)}
+  .pill--w:hover{box-shadow:0 12px 42px rgba(120,146,255,.35)}
+  .pill--g{background:rgba(255,255,255,.06);color:var(--txt);border:1px solid rgba(255,255,255,.12);backdrop-filter:blur(8px)}
+  .pill--g:hover{background:rgba(255,255,255,.11)}
+  .chip{display:inline-flex;align-items:center;gap:8px;padding:7px 14px;border-radius:999px;border:1px solid var(--line);background:rgba(255,255,255,.04);font-size:13px;color:var(--mut)}
+  .mono{font-family:"JetBrains Mono",ui-monospace,Menlo,Consolas,monospace}
+  @media (prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}html{scroll-behavior:auto}}
+
+  /* ============ NAVBAR — fixed glass ============ */
+  header{position:fixed;top:0;left:0;right:0;z-index:100;backdrop-filter:blur(16px);-webkit-backdrop-filter:blur(16px);background:rgba(2,2,4,.55);border-bottom:1px solid rgba(255,255,255,.06)}
+  .nav{display:flex;align-items:center;gap:24px;height:66px}
+  .nav__logo{font-weight:800;font-size:19px;letter-spacing:-.02em;display:flex;align-items:center;gap:9px}
+  .nav__logo svg{width:22px;height:22px}
+  .nav__logo span{color:var(--acc-soft)}
+  .nav__links{display:flex;gap:30px;margin-left:auto;font-size:14px;font-weight:500;color:var(--mut)}
+  .nav__links a{transition:color .15s}
+  .nav__links a:hover{color:var(--txt)}
+  .nav__cta{display:flex;gap:10px;align-items:center}
+  .nav__cta .pill{padding:9px 20px;font-size:13.5px}
+  @media(max-width:760px){.nav__links{display:none}}
+  @media(max-width:640px){
+    .nav{gap:12px}.nav__cta{margin-left:auto}
+    .nav__cta .pill--g{display:none}
+    .nav__cta .pill--w{padding:8px 16px;font-size:13px}
+    .nav .chip{padding:6px 10px;font-size:12px}
+  }
+
+  /* ============ HERO — centered, massive glow ============ */
+  .hero{position:relative;min-height:100vh;display:flex;flex-direction:column;align-items:center;justify-content:center;text-align:center;padding:120px 0 90px;overflow:hidden}
+  .hero::before,.hero::after{content:"";position:absolute;pointer-events:none;border-radius:50%}
+  .hero::before{width:1500px;height:1000px;left:50%;top:-320px;transform:translateX(-50%);
+    background:radial-gradient(closest-side,rgba(59,99,250,.34),rgba(59,99,250,.12) 45%,transparent 72%);
+    filter:blur(10px)}
+  .hero::after{width:900px;height:700px;left:50%;top:180px;transform:translateX(-50%);
+    background:radial-gradient(closest-side,rgba(88,116,255,.16),transparent 70%)}
+  .hero .wrap{position:relative;width:100%;display:flex;flex-direction:column;align-items:center;z-index:1}
+  .eyebrow{margin-bottom:28px}
+  .eyebrow .dot{width:7px;height:7px;border-radius:50%;background:var(--ok);box-shadow:0 0 14px var(--ok)}
+  h1{font-size:clamp(54px,10vw,124px);line-height:.98;letter-spacing:-.05em;font-weight:900;
+    background:linear-gradient(180deg,#fff 55%,rgba(255,255,255,.72));-webkit-background-clip:text;background-clip:text;color:transparent;
+    text-shadow:0 0 90px rgba(59,99,250,.35)}
+  .hero__sub{margin:26px auto 36px;color:var(--mut);font-size:clamp(16px,2vw,19px);max-width:52ch}
+  .hero__cta{display:flex;gap:14px;flex-wrap:wrap;justify-content:center}
+  .free{margin-top:24px;font-size:13.5px;color:var(--mut)}
+  .free b{color:var(--ok)}
+
+  /* ============ 3D STAGE ============ */
+  .stage{perspective:1400px;margin-top:clamp(48px,8vh,90px);width:min(470px,92vw);touch-action:default}
+  .win{position:relative;background:#1c1c1c;border:1px solid #2e2e2e;border-radius:10px;
+    overflow:hidden;transform-style:preserve-3d;will-change:transform;box-shadow:0 40px 90px rgba(0,0,0,.7)}
+  .stage.idle .win{animation:float 8s ease-in-out infinite}
+  @keyframes float{0%,100%{transform:rotateX(2deg) rotateY(-3deg)}50%{transform:rotateX(-1.5deg) rotateY(3deg)}}
+  /* shadow follower under the window — shifts with tilt */
+  .shadow{height:60px;margin-top:6px;border-radius:50%;
+    background:radial-gradient(closest-side,rgba(0,0,0,.75),rgba(59,99,250,.10) 60%,transparent);
+    filter:blur(14px);will-change:transform,opacity;transition:opacity .4s}
+  .stage.idle .shadow{animation:shfloat 8s ease-in-out infinite}
+  @keyframes shfloat{0%,100%{transform:scaleX(1);opacity:.9}50%{transform:scaleX(.92);opacity:.7}}
+
+  /* native Windows-style title bar (no icon, like the original) */
+  .win__bar{display:flex;align-items:center;gap:10px;height:34px;padding:0 4px 0 14px;
+    background:#202020;border-bottom:1px solid #2e2e2e}
+  .win__title{font-size:12.5px;font-weight:400;color:#e3e3e3;letter-spacing:.01em}
+  .win__ctrl{margin-left:auto;display:flex;height:100%}
+  .win__ctrl span{width:42px;height:100%;display:grid;place-items:center;color:#c9c9c9;
+    font-size:11px;font-family:"Segoe UI",system-ui,sans-serif;cursor:pointer;transition:background .12s,color .12s}
+  .win__ctrl span:hover{background:rgba(255,255,255,.09)}
+  .win__ctrl .x:hover{background:#e81123;color:#fff}
+
+  /* CTK mockup — exact Python GUI */
+  .ctk-body{padding:24px 20px 18px;display:flex;flex-direction:column;align-items:center;gap:14px;background:#1c1c1c}
+  .ctk-h1{font-size:22px;font-weight:800;letter-spacing:-.01em;color:#fff}
+  .ctk-status{font-size:14px;font-weight:700;color:#3ee03e}
+  .ctk-btn{width:200px;padding:9px 10px;border-radius:9px;font-size:13.5px;font-weight:700;text-align:center;cursor:pointer;border:none;font-family:inherit;display:block;transition:filter .15s,transform .1s}
+  .ctk-btn:active{transform:scale(.98)}
+  .ctk-btn-1{background:#5d5d5d;color:#f0f0f0}.ctk-btn-1:hover{background:#6a6a6a}
+  .ctk-btn-2{background:#2d8732;color:#fff;width:210px;padding:10px}.ctk-btn-2:hover{background:#38a03d}
+  .ctk-row{display:flex;align-items:center;gap:9px;font-size:13.5px;color:#eee}
+  .ctk-input{background:#1f1f1f;border:1px solid #6b6b6b;border-radius:5px;color:#fff;padding:5px 8px;width:52px;text-align:center;font-family:inherit;font-size:13px}
+  .ctk-switch-row{display:flex;align-items:center;gap:10px;margin-top:2px;cursor:pointer;user-select:none}
+  .ctk-switch{width:40px;height:20px;background:#3a3a3a;border-radius:10px;position:relative;transition:.3s;border:1px solid #232323}
+  .ctk-switch::after{content:"";position:absolute;width:16px;height:16px;background:#c9c9c9;border-radius:50%;top:1px;left:2px;transition:.3s}
+  .ctk-switch.on{background:#2d8732}
+  .ctk-switch.on::after{left:20px;background:#fff}
+  .ctk-switch-label{font-size:13.5px;color:#eee}
+  .console{height:clamp(280px,44vw,360px);width:100%;overflow-y:auto;padding:12px;
+    font:12px/1.5 Consolas,"Courier New","JetBrains Mono",monospace;
+    background:#000;border:1px solid #333;border-radius:6px}
+  .console .seed{color:#d6d6d6;white-space:pre-wrap;font:inherit;margin:0}
+  .console p{color:#c4c9d6;white-space:pre-wrap;word-break:break-word;margin:0;line-height:1.45;text-align:left}
+  .console p.ok{color:var(--ok)}
+  .console::-webkit-scrollbar{width:6px}.console::-webkit-scrollbar-thumb{background:#2a2a35;border-radius:4px}
+  .hint{font-size:11.5px;color:#4d5261;margin-top:14px;text-align:center;letter-spacing:.01em}
+
+  /* ============ SECTIONS ============ */
+  section{padding:clamp(72px,11vh,130px) 0}
+  h2{font-size:clamp(30px,5vw,54px);letter-spacing:-.04em;font-weight:800;margin-bottom:16px}
+  .lead{color:var(--mut);max-width:60ch}
+  .cards{display:grid;grid-template-columns:repeat(3,1fr);gap:16px;margin-top:48px}
+  @media(max-width:960px){.cards{grid-template-columns:repeat(2,1fr)}}
+  @media(max-width:640px){.cards{grid-template-columns:1fr}}
+  .card{background:linear-gradient(180deg,rgba(255,255,255,.035),rgba(255,255,255,.015));border:1px solid var(--line);border-radius:var(--rad);padding:28px 26px;transition:border-color .25s,transform .25s,background .25s}
+  .card:hover{border-color:rgba(109,124,255,.5);transform:translateY(-4px)}
+  .card h3{font-size:17px;margin:16px 0 8px;letter-spacing:-.015em;font-weight:700}
+  .card p{color:var(--mut);font-size:14.5px}
+  .card .ic{width:42px;height:42px;border-radius:12px;display:grid;place-items:center;
+    background:linear-gradient(160deg,rgba(59,99,250,.28),rgba(59,99,250,.08));color:#aebaff;
+    border:1px solid rgba(109,124,255,.25)}
+  .card .ic svg{width:20px;height:20px}
+  .card .tag{display:inline-block;margin-left:10px;font-size:10.5px;font-weight:700;letter-spacing:.08em;color:var(--ok);border:1px solid rgba(74,222,128,.35);border-radius:999px;padding:2px 9px;vertical-align:middle}
+
+  /* ============ FAQ — minimal, thin borders ============ */
+  .faq{margin-top:36px;border-top:1px solid rgba(255,255,255,.12)}
+  details{border-bottom:1px solid rgba(255,255,255,.12)}
+  details summary{cursor:pointer;list-style:none;display:flex;justify-content:space-between;align-items:center;gap:16px;padding:22px 4px;font-weight:600;font-size:clamp(15px,2vw,18px);letter-spacing:-.01em}
+  details summary::-webkit-details-marker{display:none}
+  details summary::after{content:"+";font-size:26px;font-weight:400;color:var(--mut);transition:transform .25s,color .25s}
+  details summary:hover::after{color:#fff}
+  details[open] summary::after{transform:rotate(45deg);color:var(--acc-soft)}
+  details p{color:var(--mut);padding:0 4px 22px;max-width:70ch}
+  details p a{color:var(--acc-soft)}
+
+  /* reveal on scroll */
+  .rv{opacity:0;transform:translateY(26px);transition:opacity .7s cubic-bezier(.2,.7,.2,1),transform .7s cubic-bezier(.2,.7,.2,1)}
+  .rv.in{opacity:1;transform:none}
+  @media (prefers-reduced-motion:reduce){.rv{opacity:1;transform:none}}
+
+  footer{border-top:1px solid var(--line);padding:36px 0 46px;color:var(--mut);font-size:13.5px}
+  .foot{display:flex;gap:18px;align-items:center;flex-wrap:wrap;justify-content:space-between}
+  .foot a:hover{color:var(--txt)}
+</style>
+</head>
+<body>
+
+<header>
+  <div class="wrap nav">
+    <a class="nav__logo" href="#top" aria-label="solver3000 home">
+      solver<span>3000</span>
+    </a>
+    <nav class="nav__links" aria-label="Main">
+      <a href="#features">Features</a>
+      <a href="#faq">FAQ</a>
+    </nav>
+    <div class="nav__cta">
+      <span class="chip" data-gs-version hidden><i class="dot" style="width:7px;height:7px;border-radius:50%;background:var(--ok)" aria-hidden="true"></i> latest <b class="mono" style="color:#aebaff">v?.?</b></span>
+      <a class="pill pill--g" href="https://github.com/Forsakenedxd/ForsakenGeneratorMacro" target="_blank" rel="noopener">GitHub</a>
+      <button class="pill pill--w" onclick="downloadFile()">Download</button>
+    </div>
+  </div>
+</header>
+
+<main id="top">
+  <!-- HERO: centered huge text, window floating below -->
+  <div class="hero">
+    <div class="wrap">
+      <span class="eyebrow chip"><i class="dot" aria-hidden="true"></i> Auto Solver for the Forsaken generator</span>
+      <h1>Solve anything.</h1>
+      <p class="hero__sub">Point it at the generator puzzle — it scans the board, finds every pair and draws the lines for you. Between keypresses, it's faster than the eye.</p>
+      <div class="hero__cta" id="get">
+        <button class="pill pill--w" onclick="downloadFile()">Get solver3000 — free
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M7 17 17 7M9 7h8v8" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
+        <a class="pill pill--g" href="#features">See how it works</a>
+      </div>
+      <p class="free"><b>100% free.</b> No keys, no pays, no premium tier — open source, forever.</p>
+
+      <!-- 3D cursor-tracking window (exact Python GUI) -->
+      <div class="stage idle" data-gs-stage>
+        <div class="win" data-gs-win role="img" aria-label="Live preview of the solver finding pairs on a board">
+          <div class="win__bar">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+              <rect x="2" y="2" width="20" height="20" rx="4" fill="#0078D7"/>
+              <rect x="8" y="8" width="8" height="8" rx="1" fill="#1E1E1E" stroke="#003D6B" stroke-width="1.5"/>
+            </svg>
+            <span class="win__title">Generator Solver 3000</span>
+            <div class="win__ctrl" aria-hidden="true">
+              <span>&#x2014;</span><span>&#x25A1;</span><span class="x">&#x2715;</span>
+            </div>
+          </div>
+          <div class="ctk-body">
+            <div class="ctk-h1">Generator Solver 3000</div>
+            <div class="ctk-status" data-gs-status>Done</div>
+
+            <button class="ctk-btn ctk-btn-1" data-gs-select>1. Select Puzzle</button>
+            <button class="ctk-btn ctk-btn-2" data-gs-solve>2. Solve Puzzle (F8)</button>
+
+            <div class="ctk-row">
+              Grid Size: <input class="ctk-input" type="text" value="6" readonly>
+            </div>
+
+            <div class="ctk-switch-row" data-gs-toggle-row>
+              <div class="ctk-switch" data-gs-toggle></div>
+              <span class="ctk-switch-label">Auto Solver</span>
+            </div>
+
+            <div class="console" data-gs-log role="log" aria-label="Solver log" aria-live="polite"><div class="seed">Attention:
+Select the puzzle WITH the white border.
+F8 - solve once, F9 - PANIC (release mouse, stop).
+Auto Solver watches the selected area for a new puzzle.</div></div>
+          </div>
+        </div>
+        <div class="shadow" data-gs-shadow aria-hidden="true"></div>
+        <p class="hint">move your cursor over the window — it watches you back</p>
+      </div>
+    </div>
+  </div>
+
+  <!-- FEATURES -->
+  <section id="features">
+    <div class="wrap">
+      <h2 class="rv">Small tool, sharp edges.</h2>
+      <p class="lead rv">Everything below runs locally on your machine. No servers, no accounts, nothing to pay for.</p>
+      <div class="cards">
+        <div class="card rv"><div class="ic"><svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M13 2 4 14h6l-1 8 9-12h-6l1-8Z" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/></svg></div>
+          <h3>One-key solving</h3><p>Press F8 and the board on screen is scanned, solved and drawn — pairs, routes, done.</p></div>
+        <div class="card rv"><div class="ic"><svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="2" stroke="currentColor" stroke-width="2"/><path d="M3 9h18M9 3v18" stroke="currentColor" stroke-width="2"/></svg></div>
+          <h3>Grid auto-correct</h3><p>Not sure if it's 6×6 or 7×7? The scanner checks your saved size against every size from 4×4 to 9×9 and picks the consistent one.</p></div>
+        <div class="card rv"><div class="ic"><svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><circle cx="12" cy="12" r="9" stroke="currentColor" stroke-width="2"/><circle cx="12" cy="12" r="3.5" fill="currentColor"/></svg></div>
+          <h3>Official palette snap<span class="tag">P12</span></h3><p>Detected colors are snapped to the game's 10 real dot colors, so lighting and vignette can't split one pair or merge lookalikes.</p></div>
+        <div class="card rv"><div class="ic"><svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M4 17 10 4l3 7 3-4 4 10" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg></div>
+          <h3>Honest logs</h3><p>The console tells the truth: which board source hit, what grid it fitted, where each pair goes — and when it genuinely found nothing.</p></div>
+        <div class="card rv"><div class="ic"><svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><circle cx="12" cy="12" r="9" stroke="currentColor" stroke-width="2"/><path d="M12 7v5l3 3" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg></div>
+          <h3>8-second ceiling</h3><p>The solver never spins forever: hard 8 s limit per board, then it says "no solution" instead of freezing your game.</p></div>
+        <div class="card rv"><div class="ic"><svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M12 21s-7-4.6-9.5-9A5.6 5.6 0 0 1 12 6.3 5.6 5.6 0 0 1 21.5 12C19 16.4 12 21 12 21Z" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/></svg></div>
+          <h3>Free, forever<span class="tag">FREE</span></h3><p>No pricing page, no pro plan, no key system. Clone it, run it, patch it — it's yours.</p></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- FAQ — exact Q&As preserved -->
+  <section id="faq">
+    <div class="wrap">
+      <h2 class="rv">Questions.</h2>
+      <div class="faq rv">
+        <details open><summary>Is it free?</summary><p>Yes its free and open source</p></details>
+        <details><summary>How does it work?</summary><p>It takes a screenshot and checks for colours</p></details>
+        <details><summary>What are controls / how to use ts?</summary><p>F8 to start, F9 never works tbh</p></details>
+        <details><summary>IT says no solution</summary><p>report in discord server and your debug board photo</p></details>
+      </div>
+    </div>
+  </section>
+</main>
+
+<footer>
+  <div class="wrap foot">
+    <span>© 2026 solver3000 — free &amp; open source</span>
+    <span><a href="https://github.com/Forsakenedxd/ForsakenGeneratorMacro" target="_blank" rel="noopener">GitHub</a> · <a href="#faq">FAQ</a> · <span class="mono" data-gs-footver></span></span>
+  </div>
+</footer>
+
+<script>
+/* ===== ROBUST DOWNLOAD SCRIPT (preserved exactly) ===== */
+function downloadFile() {
+    const url = 'https://raw.githubusercontent.com/Forsakenedxd/ForsakenGeneratorMacro/main/Forsakengen.py';
+    const btns = document.querySelectorAll('.pill--w');
+    const originalTexts = Array.from(btns).map(b => b.innerHTML);
+    btns.forEach(b => { b.innerHTML = 'Downloading...'; b.style.opacity = '0.7'; b.style.pointerEvents = 'none'; });
+
+    fetch(url)
+        .then(response => {
+            if (!response.ok) throw new Error("Network response was not ok");
+            return response.blob();
+        })
+        .then(blob => {
+            const blobUrl = window.URL.createObjectURL(blob);
+            const a = document.createElement('a');
+            a.style.display = 'none';
+            a.href = blobUrl;
+            a.download = 'Forsakengen.py';
+            document.body.appendChild(a);
+            a.click();
+            window.URL.revokeObjectURL(blobUrl);
+            document.body.removeChild(a);
+        })
+        .catch(error => {
+            alert("Download failed. Opening GitHub.");
+            window.open(url, '_blank');
+        })
+        .finally(() => {
+            btns.forEach((b, i) => { b.innerHTML = originalTexts[i]; b.style.opacity = '1'; b.style.pointerEvents = 'auto'; });
+        });
+}
+
+/* ===== 3D TILT + DYNAMIC FLOATING SHADOW ===== */
+(function(){
+  var stage=document.querySelector("[data-gs-stage]"),
+      win=document.querySelector("[data-gs-win]"),
+      shadow=document.querySelector("[data-gs-shadow]");
+  var reduced=matchMedia("(prefers-reduced-motion: reduce)").matches;
+  if(!stage||!win||reduced||!matchMedia("(hover:hover) and (pointer:fine)").matches)return;
+  stage.classList.remove("idle");
+  var tx=0,ty=0,cx=0,cy=0,raf=null;
+  function tick(){
+    cx+=(tx-cx)*0.10;cy+=(ty-cy)*0.10;
+    win.style.transform="rotateX("+cy.toFixed(2)+"deg) rotateY("+cx.toFixed(2)+"deg)";
+    if(shadow){
+      shadow.style.transform="translateX("+(-cx*4).toFixed(1)+"px) scale("+(1-Math.abs(cy)/90).toFixed(3)+","+((1-Math.abs(cy)/140)).toFixed(3)+")";
+      shadow.style.opacity=(0.9-Math.abs(cy)/60).toFixed(2);
+    }
+    if(Math.abs(tx-cx)>0.05||Math.abs(ty-cy)>0.05)raf=requestAnimationFrame(tick);
+    else raf=null;}
+  function aim(e){
+    var r=stage.getBoundingClientRect();
+    tx=((e.clientX-r.left)/r.width-0.5)*22;
+    ty=-((e.clientY-r.top)/r.height-0.5)*16;
+    if(!raf)raf=requestAnimationFrame(tick);}
+  function rest(){tx=0;ty=0;if(!raf)raf=requestAnimationFrame(tick);}
+  stage.addEventListener("mousemove",aim);
+  stage.addEventListener("mouseleave",rest);
+  stage.addEventListener("mouseenter",aim);
+})();
+
+/* ===== SIMULATION LOGIC (preserved exactly) ===== */
+(function(){
+  const log = document.querySelector("[data-gs-log]");
+  const btn = document.querySelector("[data-gs-solve]");
+  const status = document.querySelector("[data-gs-status]");
+  const selectBtn = document.querySelector("[data-gs-select]");
+  const toggleRow = document.querySelector("[data-gs-toggle-row]");
+  const toggle = document.querySelector("[data-gs-toggle]");
+
+  if(!log) return;
+  let autoOn = false;
+  let autoTimer = null;
+
+  function addLog(text, isOk = false) {
+    const p = document.createElement("p");
+    if (isOk) p.className = "ok";
+    p.textContent = "> " + text;
+    log.appendChild(p);
+    log.scrollTop = log.scrollHeight;
+  }
+
+  function setStatus(text) {
+    status.textContent = text;
+    status.style.color = text === "Done" ? "#55ff55" : (text === "Scanning..." ? "#ffb347" : "#ff5555");
+  }
+
+  function runSim() {
+    if (btn.style.pointerEvents === "none") return;
+
+    btn.style.pointerEvents = "none";
+    selectBtn.style.pointerEvents = "none";
+    setStatus(autoOn ? "Scanning..." : "Solving...");
+
+    const seq = [
+      "Taking screenshot and scanning...",
+      "Board located via 'dark' bbox, 12 dots, grid 6x6.",
+      "Detected grid:",
+      "[0, 0, 0, 0, 0, 1]",
+      "[0, 6, 0, 0, 0, 0]",
+      "[0, 5, 0, 2, 0, 0]",
+      "[0, 3, 4, 0, 0, 1]",
+      "[0, 3, 0, 0, 0, 1]",
+      "[3, 6, 0, 0, 0, 1]",
+      "Solved in 0.00s. Drawing lines...",
+      "Pair 1: R D L D L L D D D A",
+      "Pair 2: R U U L L L L D D R D R D",
+      "Pair 3: R D",
+      "Pair 4: R",
+      "Pair 5: R D",
+      "Pair 6: R R"
+    ];
+
+    let i = 0;
+    function step() {
+      if (i < seq.length) {
+        addLog(seq[i]);
+        i++;
+        setTimeout(step, 80);
+      } else {
+        addLog("Done.", true);
+        setStatus("Done");
+        btn.style.pointerEvents = "auto";
+        selectBtn.style.pointerEvents = "auto";
+
+        if (autoOn) {
+          setStatus("Scanning...");
+          autoTimer = setTimeout(runSim, 3000);
+        }
+      }
+    }
+    step();
+  }
+
+  btn.addEventListener("click", runSim);
+  selectBtn.addEventListener("click", () => {
+    addLog("Selecting screen area...");
+    setStatus("Done");
+  });
+
+  toggleRow.addEventListener("click", () => {
+    toggle.classList.toggle("on");
+    autoOn = toggle.classList.contains("on");
+    addLog("Auto Solver turned " + (autoOn ? "ON" : "OFF"));
+    if (autoOn) {
+      setStatus("Scanning...");
+      autoTimer = setTimeout(runSim, 1000);
+    } else {
+      clearTimeout(autoTimer);
+      setStatus("Done");
+    }
+  });
+
+  setTimeout(runSim, 1000);
+})();
+
+/* ===== VERSION FETCH (preserved exactly) ===== */
+(function(){
+  var chips=document.querySelectorAll("[data-gs-version]"),foot=document.querySelector("[data-gs-footver]");
+  if(!chips.length&&typeof fetch!=="function")return;
+  fetch("https://raw.githubusercontent.com/Forsakenedxd/ForsakenGeneratorMacro/main/version.real",{cache:"no-store"})
+    .then(function(r){if(!r.ok)throw new Error(r.status);return r.text();})
+    .then(function(t){var v=(t||"").trim();if(!v||v.length>16)return;
+      chips.forEach(function(c){var b=c.querySelector("b");if(b)b.textContent=v;c.hidden=false;});
+      if(foot)foot.textContent="v"+v.replace(/^v/,"");})
+    .catch(function(){});
+})();
+
+/* ===== SCROLL REVEAL ===== */
+(function(){
+  if(matchMedia("(prefers-reduced-motion: reduce)").matches)return;
+  var els=document.querySelectorAll(".rv");
+  if(!("IntersectionObserver" in window)){els.forEach(function(e){e.classList.add("in");});return;}
+  var io=new IntersectionObserver(function(entries){
+    entries.forEach(function(e){
+      if(e.isIntersecting){e.target.classList.add("in");io.unobserve(e.target);}
+    });
+  },{rootMargin:"0px 0px -8% 0px"});
+  els.forEach(function(el){io.observe(el);});
+})();
+</script>
+</body>
+</html>
