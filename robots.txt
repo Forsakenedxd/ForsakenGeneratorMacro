@@ -1,0 +1,3 @@
+User-agent: *
+Allow: /
+Sitemap: https://forsakenedxd.github.io/ForsakenGeneratorMacro/sitemap.xml
