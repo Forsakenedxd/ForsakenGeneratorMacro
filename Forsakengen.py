@@ -340,8 +340,8 @@ def _find_dots(board_img):
 
     def keep_dot_scale(pl):
         if len(pl) < 4: return pl
-        med = float(np.median([a for _c, a, _r in pl]))
-        return [t for t in pl if 0.15 * med <= t[1] <= 4.0 * med]
+        med = float(np.median([t[2] for t in pl]))
+        return [t for t in pl if 0.15 * med <= t[2] <= 4.0 * med]
 
     def median_color(cnt, area):
         blob = np.zeros((bh_, bw_), np.uint8)
@@ -360,21 +360,99 @@ def _find_dots(board_img):
                 return True
         return False
 
+    def moments_cxcy(cnt):
+        M = cv2.moments(cnt)
+        if M["m00"] == 0: return None
+        return (M["m10"] / M["m00"], M["m01"] / M["m00"])
+
+    def region_color(bm, cx, cy, rad):
+        # Median blob colour in a disc around (cx, cy), digits excluded.
+        x0, x1 = max(0, int(cx - rad)), min(bw_, int(cx + rad) + 1)
+        y0, y1 = max(0, int(cy - rad)), min(bh_, int(cy + rad) + 1)
+        if x1 <= x0 or y1 <= y0: return None
+        yy, xx = np.ogrid[y0:y1, x0:x1]
+        disc = ((yy - cy) ** 2 + (xx - cx) ** 2) <= rad * rad
+        core = disc & (bm[y0:y1, x0:x1] > 0) & (mask_text[y0:y1, x0:x1] == 0)
+        if np.count_nonzero(core) < 30:
+            core = disc & (bm[y0:y1, x0:x1] > 0)
+        px = board_img[y0:y1, x0:x1][core]
+        if px.size == 0: return None
+        return np.median(px, axis=0)
+
+    def blob_mask(cnt):
+        m = np.zeros((bh_, bw_), np.uint8)
+        cv2.drawContours(m, [cnt], -1, 255, -1)
+        return m
+
+    def split_big_blob(cnt, area, rect):
+        """A highlight capsule from the game can merge several dots plus the
+        path fill between them into one big blob. The white digits still mark
+        each dot's centre, so use digit clusters inside the blob to split it."""
+        bm = blob_mask(cnt)
+        txt = cv2.morphologyEx(cv2.bitwise_and(mask_text, bm), cv2.MORPH_OPEN, kernel)
+        tc, _ = cv2.findContours(txt, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        cents = []
+        for c in tc:
+            if cv2.contourArea(c) < 20: continue
+            cc = moments_cxcy(c)
+            if cc: cents.append(cc)
+        groups = []
+        for cx, cy in cents:          # merge digit fragments of one number
+            for g in groups:
+                if abs(cx - g[0]) < 24 and abs(cy - g[1]) < 24:
+                    g[0] = (g[0] + cx) / 2; g[1] = (g[1] + cy) / 2
+                    break
+            else:
+                groups.append([cx, cy])
+        if len(groups) < 2: return []
+        rad = max(8.0, 0.35 * min(rect[2], rect[3]))
+        pieces = []
+        for cx, cy in groups:
+            col = region_color(bm, cx, cy, rad)
+            if col is None: continue
+            r = int(rad)
+            pieces.append((cx, cy, max(1, area // len(groups)),
+                           (int(cx - r), int(cy - r), 2 * r, 2 * r), col))
+        return pieces if len(pieces) >= 2 else []
+
+    cand1 = round_blobs(cv2.bitwise_and(mask_dot, cv2.bitwise_not(mask_text)))
+    cand2 = round_blobs(mask_dot)
+    areas = sorted(a for _c, a, _r in cand1 + cand2)
+    med = float(np.median(areas)) if areas else 0.0
+    if med > 0:
+        smaller = [a for a in areas if a <= 2.2 * med]
+        if smaller: med = float(np.median(smaller))
+
     dots = []
     taken = []
-    for cnt, area, rect in keep_dot_scale(round_blobs(cv2.bitwise_and(mask_dot, cv2.bitwise_not(mask_text)))):
-        dots.append((cnt, area, rect, median_color(cnt, area)))
+    for cnt, area, rect in cand1:
+        cc = moments_cxcy(cnt)
+        if cc is None: continue
+        if med > 0 and area > 2.2 * med:
+            pieces = split_big_blob(cnt, area, rect)
+            if pieces:
+                dots.extend(pieces)
+                taken.extend(p[3] for p in pieces)
+                continue
+        dots.append((cc[0], cc[1], area, rect, median_color(cnt, area)))
         taken.append(rect)
-    for cnt, area, rect in keep_dot_scale(round_blobs(mask_dot)):
+    for cnt, area, rect in cand2:
         if overlaps(rect, taken): continue
-        dots.append((cnt, area, rect, median_color(cnt, area)))
+        cc = moments_cxcy(cnt)
+        if cc is None: continue
+        if med > 0 and area > 2.2 * med:
+            pieces = split_big_blob(cnt, area, rect)
+            if pieces:
+                dots.extend(pieces)
+                taken.extend(p[3] for p in pieces)
+                continue
+        dots.append((cc[0], cc[1], area, rect, median_color(cnt, area)))
         taken.append(rect)
+    dots = keep_dot_scale(dots)
 
     out = []
-    for cnt, area, rect, bgr in dots:
-        M = cv2.moments(cnt)
-        if M["m00"] == 0: continue
-        out.append({"cx": M["m10"] / M["m00"], "cy": M["m01"] / M["m00"], "bgr": bgr, "area": area})
+    for cx, cy, area, _rect, bgr in dots:
+        out.append({"cx": cx, "cy": cy, "bgr": bgr, "area": area})
     return out
 
 def _cluster_pairs(dots):
