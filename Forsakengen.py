@@ -527,12 +527,18 @@ def _assign_grid(dots, k, w, h):
         cells[(row, col)] = d
         err += e
 
+    # The even-division pass above can "succeed" while being visibly off
+    # (board offset inside the detected bbox, true pitch != w/k). The axis
+    # fit below finds origin+pitch freely and is far more accurate, so run
+    # it even when the first pass worked and keep the better result.
+    # Otherwise a fine over-split lattice (e.g. 9x9 half-pitch over a 6x6
+    # board) fits the dots better than the true grid and wins in _choose_grid.
+    candidates = []
     if ok:
-        fit = (0.0, 0.0, cell_w, cell_h)
-    else:
-        fx = _fit_axis([d["cx"] for d in dots], k, w)
-        fy = _fit_axis([d["cy"] for d in dots], k, h)
-        if fx is None or fy is None: return None
+        candidates.append((0, err, cells, 0.0, (0.0, 0.0, cell_w, cell_h)))
+    fx = _fit_axis([d["cx"] for d in dots], k, w)
+    fy = _fit_axis([d["cy"] for d in dots], k, h)
+    if fx is not None and fy is not None:
         ox, px = fx[0], fx[1]
         oy, py = fy[0], fy[1]
         lim2 = max(6.0, 0.30 * min(px, py))
@@ -544,15 +550,17 @@ def _assign_grid(dots, k, w, h):
             e = math.hypot(d["cx"] - (ox + (col + 0.5) * px), d["cy"] - (oy + (row + 0.5) * py))
             if e <= lim2: scored.append((e, row, col, d))
         scored.sort(key=lambda t: t[0])
-        if len(scored) < max(4, len(dots) - 2): return None
-        cells, err = {}, 0.0
-        for e, row, col, d in scored:
-            if (row, col) in cells: continue
-            cells[(row, col)] = d
-            err += e
-        if len(cells) < max(4, len(dots) - 2): return None
-        asym = fx[4] + fy[4]
-        fit = (ox, oy, px, py)
+        if len(scored) >= max(4, len(dots) - 2):
+            cells2, err2 = {}, 0.0
+            for e, row, col, d in scored:
+                if (row, col) in cells2: continue
+                cells2[(row, col)] = d
+                err2 += e
+            if len(cells2) >= max(4, len(dots) - 2):
+                asym2 = fx[4] + fy[4]
+                candidates.append((len(dots) - len(cells2), err2, cells2, asym2, (ox, oy, px, py)))
+    if not candidates: return None
+    _drops, err, cells, asym, fit = min(candidates, key=lambda t: (t[0], t[1]))
 
     cols = sorted({c for (_r, c) in cells})
     rows = sorted({r for (r, _c) in cells})
@@ -572,7 +580,12 @@ def _choose_grid(dots, w, h, grid_size):
         res = _assign_grid(dots, k, w, h)
         if res is None: continue
         drops = len(dots) - len(res[1])
-        key = (drops, res[2], res[4], res[3], 0 if k == gs else 1)
+        # The saved grid size is authoritative for a saved scheme: when it
+        # fits with no dropped dots, keep it even if another lattice edges
+        # it out on raw fit error (an over-split half-pitch grid - e.g. 9x9
+        # over a 6x6 board - always fits dots "better"). Auto-correct to a
+        # different size only when the saved size actually drops dots.
+        key = (drops, 0 if k == gs else 1, res[2], res[4], res[3])
         if best is None or key < best[0]: best = (key, (k, res[0], res[1], res[5]))
     return best[1] if best else None
 
