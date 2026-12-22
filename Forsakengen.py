@@ -389,11 +389,15 @@ def _find_dots(board_img):
         path fill between them into one big blob. The white digits still mark
         each dot's centre, so use digit clusters inside the blob to split it."""
         bm = blob_mask(cnt)
-        txt = cv2.morphologyEx(cv2.bitwise_and(mask_text, bm), cv2.MORPH_OPEN, kernel)
+        # No opening here: white digits on dark dots (violet, deep blue) have
+        # thin anti-aliased strokes that a 3x3 open erases, leaving fragments
+        # too small for the old area filter - the capsule then never splits
+        # and both dots of the pair are lost.
+        txt = cv2.bitwise_and(mask_text, bm)
         tc, _ = cv2.findContours(txt, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
         cents = []
         for c in tc:
-            if cv2.contourArea(c) < 20: continue
+            if cv2.contourArea(c) < 4: continue
             cc = moments_cxcy(c)
             if cc: cents.append(cc)
         groups = []
@@ -415,9 +419,45 @@ def _find_dots(board_img):
                            (int(cx - r), int(cy - r), 2 * r, 2 * r), col))
         return pieces if len(pieces) >= 2 else []
 
+    # Thin bridges (grid lines, faint capsule edges) can merge the two dots of
+    # a pair - or a whole board region - into one elongated blob that the
+    # aspect filter in round_blobs rejects, silently dropping both dots. A
+    # wider opening severs those bridges while the dots (solid discs) survive;
+    # these candidates are deduped against the plain-mask ones via `taken`.
+    def has_digit(rect):
+        """Real dots carry a white number at their centre; severed path or
+        grid-line fragments do not. Used to vet candidates from the extra
+        (bridge-severed) passes so they cannot add phantom dots."""
+        bx, by, bw2, bh2 = rect
+        sub = mask_text[max(0, by):by + bh2, max(0, bx):bx + bw2]
+        return bool(np.count_nonzero(sub) >= 10)
+
+    def split_only_blobs(mask):
+        """Merged-dot blobs that FAIL the aspect filter: two dots of a pair
+        bridged by a highlight capsule or grid line form a ~1:2 (or 2:1)
+        shape. Never kept whole - only a successful digit split accepts them."""
+        m = cv2.morphologyEx(mask, cv2.MORPH_OPEN, kernel)
+        cnts, _ = cv2.findContours(m, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        out = []
+        for cnt in cnts:
+            area = cv2.contourArea(cnt)
+            if area < max(150.0, board_area * 0.0008) or area > board_area * 0.06: continue
+            bx, by, bw2, bh2 = cv2.boundingRect(cnt)
+            if bh2 == 0 or not (0.28 < float(bw2) / bh2 < 3.6): continue
+            perim = cv2.arcLength(cnt, True)
+            circ = (4 * math.pi * area / (perim * perim)) if perim > 0 else 0.0
+            if circ < 0.30: continue
+            out.append((cnt, area, (bx, by, bw2, bh2)))
+        return out
+
+    mask_open = cv2.morphologyEx(mask_dot, cv2.MORPH_OPEN, np.ones((9, 9), np.uint8))
     cand1 = round_blobs(cv2.bitwise_and(mask_dot, cv2.bitwise_not(mask_text)))
     cand2 = round_blobs(mask_dot)
-    areas = sorted(a for _c, a, _r in cand1 + cand2)
+    cand3 = [t for t in round_blobs(cv2.bitwise_and(mask_open, cv2.bitwise_not(mask_text))) if has_digit(t[2])]
+    cand4 = [t for t in round_blobs(mask_open) if has_digit(t[2])]
+    cand5 = split_only_blobs(mask_dot)
+    cand6 = split_only_blobs(mask_open)
+    areas = sorted(a for _c, a, _r in cand1 + cand2 + cand3 + cand4)
     med = float(np.median(areas)) if areas else 0.0
     if med > 0:
         smaller = [a for a in areas if a <= 2.2 * med]
@@ -425,18 +465,7 @@ def _find_dots(board_img):
 
     dots = []
     taken = []
-    for cnt, area, rect in cand1:
-        cc = moments_cxcy(cnt)
-        if cc is None: continue
-        if med > 0 and area > 2.2 * med:
-            pieces = split_big_blob(cnt, area, rect)
-            if pieces:
-                dots.extend(pieces)
-                taken.extend(p[3] for p in pieces)
-                continue
-        dots.append((cc[0], cc[1], area, rect, median_color(cnt, area)))
-        taken.append(rect)
-    for cnt, area, rect in cand2:
+    for cnt, area, rect in cand1 + cand2 + cand3 + cand4:
         if overlaps(rect, taken): continue
         cc = moments_cxcy(cnt)
         if cc is None: continue
@@ -448,10 +477,18 @@ def _find_dots(board_img):
                 continue
         dots.append((cc[0], cc[1], area, rect, median_color(cnt, area)))
         taken.append(rect)
+    for cnt, area, rect in cand5 + cand6:
+        # Merged-pair blobs: rescue the two dots via their white digits only.
+        if overlaps(rect, taken): continue
+        pieces = split_big_blob(cnt, area, rect)
+        if pieces:
+            dots.extend(pieces)
+            taken.extend(p[3] for p in pieces)
     dots = keep_dot_scale(dots)
 
     out = []
     for cx, cy, area, _rect, bgr in dots:
+        if bgr is None or not np.all(np.isfinite(bgr)): continue
         out.append({"cx": cx, "cy": cy, "bgr": bgr, "area": area})
     return out
 
