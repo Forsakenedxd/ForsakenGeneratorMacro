@@ -463,6 +463,24 @@ def _find_dots(board_img):
         smaller = [a for a in areas if a <= 2.2 * med]
         if smaller: med = float(np.median(smaller))
 
+    # Pipe-merged dots: when a pair is already piped, its dots merge with the
+    # pipe (and the dark route tint the game paints over completed pairs) into
+    # one huge blob that no round-blob pass accepts and whose area also
+    # exceeds the split path's cap. Recover them in two steps: keep only the
+    # bright route pixels (the tint's V sits ~73-90, the route >= 160), then
+    # strip the pipes with an opening sized between the pipe width and the
+    # dot diameter (pipe ~0.63 x dot here), which leaves each dot as an
+    # isolated disc that the digit check vets.
+    med_guess = med if med > 0 else max(800.0, board_area * 0.005)
+    dot_d = 2.0 * math.sqrt(med_guess / math.pi)
+    ksz = int(dot_d * 0.72)
+    ksz += (ksz + 1) % 2
+    ksz = max(11, min(61, ksz))
+    bright = cv2.bitwise_and(mask_dot, cv2.inRange(hsv, np.array([0, 0, 130]), np.array([180, 255, 255])))
+    strip = cv2.morphologyEx(
+        bright, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (ksz, ksz)))
+    cand7 = [t for t in round_blobs(strip) if has_digit(t[2])]
+
     dots = []
     taken = []
     for cnt, area, rect in cand1 + cand2 + cand3 + cand4:
@@ -484,6 +502,13 @@ def _find_dots(board_img):
         if pieces:
             dots.extend(pieces)
             taken.extend(p[3] for p in pieces)
+    for cnt, area, rect in cand7:
+        # Dots dug out of their own pipes by the strip pass.
+        if overlaps(rect, taken): continue
+        cc = moments_cxcy(cnt)
+        if cc is None: continue
+        dots.append((cc[0], cc[1], area, rect, median_color(cnt, area)))
+        taken.append(rect)
     dots = keep_dot_scale(dots)
 
     out = []
@@ -688,6 +713,693 @@ def route_dirs(path):
     step = {(0, 1): "R", (0, -1): "L", (1, 0): "D", (-1, 0): "U"}
     return " ".join(step[(r2 - r1, c2 - c1)] for (r1, c1), (r2, c2) in zip(path, path[1:]))
 
+# --- MISSING-PAIR FIX PASS (added) -------------------------------------------
+# The full-coverage solver needs a blank board. When a puzzle is already
+# half-piped (or a drag failed halfway), this pass reads the pipes that are
+# on the board, keeps them, and only connects the pairs that are still
+# stranded - through the empty cells, plus the pair's own leftover segments
+# (the game resets those when you re-drag from its dot). plan_draw() decides
+# which mode to use, and _run_solve re-checks the board after drawing so a
+# drag that did not register gets redrawn instead of being lost.
+
+def _patch_pipe_color(img, cx, cy, rad):
+    """Color of whatever is painted in this cell, or None when the cell is the
+    plain dark board. Uses the brighter pixels of the center patch, so a pipe
+    bend that only covers part of the cell still reads as its color while the
+    dark board texture never does."""
+    patch = img[max(0, cy - rad):cy + rad, max(0, cx - rad):cx + rad]
+    if not patch.size:
+        return None
+    flat = patch.reshape(-1, 3).astype(float)
+    bright = flat[flat.max(axis=1) >= 40]
+    if bright.shape[0] < max(12, int(0.04 * flat.shape[0])):
+        return None
+    return np.median(bright, axis=0)
+
+
+def _match_pipe_pair(sample, refs):
+    """Best pair id for a cell color among (pair_id, color) references, or 0.
+    Chromaticity is brightness-independent, so a shaded pipe still matches its
+    dot; hard Euclidean + brightness gates keep dark board noise from
+    matching anything."""
+    best = None
+    for pid, ref in refs:
+        eu = float(np.sqrt(np.sum((sample - ref) ** 2)))
+        if eu >= 150:
+            continue
+        cs = sample / max(float(np.sum(sample)), 1.0)
+        cr = ref / max(float(np.sum(ref)), 1.0)
+        cd = float(np.sqrt(np.sum((cs - cr) ** 2)))
+        if cd >= 0.11:
+            continue
+        key = (round(cd, 4), round(eu, 1))
+        if best is None or key < best[0]:
+            best = (key, pid)
+    return best[1] if best else 0
+
+
+def read_pipe_grid(img, geom, raw_grid):
+    """Classify every cell: 0 = empty, pair_id = that pair's pipe or dot.
+    Returns (pipes, endpoints) with endpoints[pair_id] = [(row, col), ...]."""
+    k = len(raw_grid)
+    rad = max(4, int(0.18 * min(geom.get("cell_w", 1), geom.get("cell_h", 1))))
+    pipes = [[0] * k for _ in range(k)]
+    endpoints = {}
+    pair_colors = {}
+    for r in range(k):
+        for c in range(k):
+            pid = int(raw_grid[r][c])
+            if pid:
+                pipes[r][c] = pid
+                endpoints.setdefault(pid, []).append((r, c))
+                cx, cy = cell_center(geom, r, c)
+                patch = img[max(0, cy - rad):cy + rad, max(0, cx - rad):cx + rad]
+                if patch.size:
+                    pair_colors.setdefault(pid, []).append(np.median(patch.reshape(-1, 3), axis=0))
+
+    def refs():
+        return [(pid, col) for pid in sorted(pair_colors) for col in pair_colors[pid]]
+
+    # Pass 1: match every unpainted cell against the dot colors. Cells that
+    # pass but lose the best-match vote stay candidates for pass 2.
+    sampled = []
+    for r in range(k):
+        for c in range(k):
+            if pipes[r][c]:
+                continue
+            cx, cy = cell_center(geom, r, c)
+            sample = _patch_pipe_color(img, cx, cy, rad)
+            if sample is None:
+                continue
+            sampled.append(((r, c), sample))
+            pid = _match_pipe_pair(sample, refs())
+            if pid:
+                pipes[r][c] = pid
+    # Pass 2: region growing - cells painted in pass 1 become extra color
+    # references for their pair, which also catches pipes rendered in a
+    # different shade than their dots.
+    for pid in sorted(pair_colors):
+        cols = [s for (rc, s) in sampled if pipes[rc[0]][rc[1]] == pid]
+        if cols:
+            pair_colors[pid].append(np.median(np.array(cols), axis=0))
+    for (r, c), sample in sampled:
+        if pipes[r][c]:
+            continue
+        pid = _match_pipe_pair(sample, refs())
+        if pid:
+            pipes[r][c] = pid
+    return pipes, endpoints
+
+
+def _fix_bfs(a, b, blocked, k):
+    """Shortest path a->b through cells not in blocked (a and b always pass)."""
+    if a == b:
+        return [a]
+    prev = {a: None}
+    dq = deque([a])
+    while dq:
+        cur = dq.popleft()
+        r, c = cur
+        for dr, dc in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+            nxt = (r + dr, c + dc)
+            if not (0 <= nxt[0] < k and 0 <= nxt[1] < k) or nxt in prev or nxt in blocked:
+                continue
+            prev[nxt] = cur
+            if nxt == b:
+                path = [nxt]
+                while prev[path[-1]] is not None:
+                    path.append(prev[path[-1]])
+                return path[::-1]
+            dq.append(nxt)
+    return None
+
+
+def _fix_candidates(a, b, blocked_set, allowed, k, max_paths=24, node_budget=40000):
+    """Candidate paths a->b, shortest first: the plain BFS shortest path
+    (identical to the old behaviour) plus longer alternatives found by a
+    bounded DFS, so the connector can backtrack when the shortest path would
+    wall in a later pair. blocked_set = cells that may not be entered;
+    allowed = cells that may be used as intermediate steps (b always ends)."""
+    cands = [p for p in (_fix_bfs(a, b, blocked_set, k),) if p]
+    if not cands:
+        return []
+    seen = {tuple(p) for p in cands}
+    paths = []
+    budget = [node_budget]
+
+    def dfs(cur, path, slack):
+        if budget[0] <= 0 or len(paths) >= max_paths:
+            return
+        budget[0] -= 1
+        if cur == b:
+            if tuple(path) not in seen:
+                seen.add(tuple(path))
+                paths.append(path[:])
+            return
+        r, c = cur
+        if len(path) - 1 + abs(r - b[0]) + abs(c - b[1]) > l0 + slack:
+            return
+        for dr, dc in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+            nxt = (r + dr, c + dc)
+            if (0 <= nxt[0] < k and 0 <= nxt[1] < k and nxt not in on_path
+                    and (nxt == b or nxt in allowed)):
+                on_path.add(nxt)
+                path.append(nxt)
+                dfs(nxt, path, slack)
+                path.pop()
+                on_path.discard(nxt)
+                if len(paths) >= max_paths or budget[0] <= 0:
+                    return
+
+    l0 = len(cands[0]) - 1 if cands else 0
+    for slack in (0, 2, 4, 6, 9, 12, 16, 25):
+        if len(paths) >= max_paths or budget[0] <= 0:
+            break
+        on_path = {a}
+        dfs(a, [a], slack)
+    paths.sort(key=len)
+    cands.extend(paths)
+    return cands
+
+
+def connect_missing_pairs(pipes, endpoints):
+    """Paths for pairs whose dots are not linked yet: routes through empty
+    cells plus the pair's own leftover pipe cells, keeping every other pair
+    intact. Tries alternative routes and backtracks when one pair's shortest
+    path would wall in another. Returns {pair_id: [(row, col), ...]} (empty =
+    nothing missing / nothing connectable) or None when a pair does not have
+    exactly two dots."""
+    k = len(pipes)
+    all_cells = {(r, c) for r in range(k) for c in range(k)}
+    pair_cells = {}
+    for r in range(k):
+        for c in range(k):
+            if pipes[r][c]:
+                pair_cells.setdefault(pipes[r][c], set()).add((r, c))
+    missing = []
+    for pid, pts in endpoints.items():
+        if len(pts) != 2:
+            return None
+        own = pair_cells.get(pid, set())
+        if _fix_bfs(pts[0], pts[1], all_cells - own, k) is None:
+            missing.append(pid)
+    missing.sort(key=lambda p: (abs(endpoints[p][0][0] - endpoints[p][1][0])
+                                + abs(endpoints[p][0][1] - endpoints[p][1][1])))
+    blocked_base = {(r, c) for r in range(k) for c in range(k) if pipes[r][c]}
+    results = {}
+    steps = [2000]
+
+    def solve(i, blocked):
+        if i == len(missing):
+            return True
+        if steps[0] <= 0:
+            return False
+        steps[0] -= 1
+        pid = missing[i]
+        a, b = endpoints[pid]
+        own = pair_cells.get(pid, set())
+        free = (all_cells - blocked) | own
+        for path in _fix_candidates(a, b, (blocked - own) - {a, b}, free, k):
+            results[pid] = path
+            if solve(i + 1, blocked | set(path)):
+                return True
+            del results[pid]
+        return False
+
+    if solve(0, blocked_base):
+        return results
+    # Could not satisfy every stranded pair jointly - keep whatever links
+    # still fit (skipping dead ends) so the bot draws something useful.
+    for pid in missing:
+        a, b = endpoints[pid]
+        own = pair_cells.get(pid, set())
+        path = _fix_bfs(a, b, (blocked_base - own) - {a, b}, k)
+        if path is None:
+            continue
+        results[pid] = path
+        blocked_base |= set(path)
+    return results
+
+
+def existing_pipe_cells(pipes, endpoints):
+    """Pipe cells on the board that are not dot cells (0 = fresh board)."""
+    return sum(1 for row in pipes for v in row if v) - sum(len(v) for v in endpoints.values())
+
+
+def plan_draw(pipes, endpoints, full_solution):
+    """Decide what to draw for the board as read off the screen.
+
+    Returns (mode, solution):
+      "done" - every pair is already linked, draw nothing;
+      "fix"  - board already has pipes: keep them and draw only the stranded
+               pairs that can still be linked through the empty cells;
+      "full" - draw the fresh full solution (fresh board, or the stranded
+               pairs are walled in and a full redraw is the only way out);
+      "none" - nothing drawable."""
+    if existing_pipe_cells(pipes, endpoints) <= 0:
+        if full_solution:
+            return ("full", full_solution)
+        fix = connect_missing_pairs(pipes, endpoints)
+        if fix:
+            return ("fix", fix)
+        return ("none", None)
+    fix = connect_missing_pairs(pipes, endpoints)
+    if fix is None:
+        if full_solution:
+            return ("full", full_solution)
+        return ("none", None)
+    if not fix:
+        return ("done", {})
+    # Would every stranded pair actually be linked by these routes? If some
+    # pair stays walled in, a full redraw is the only way out.
+    k = len(pipes)
+    all_cells = {(r, c) for r in range(k) for c in range(k)}
+    pipes2 = [row[:] for row in pipes]
+    for pid, path in fix.items():
+        for (r, c) in path:
+            pipes2[r][c] = pid
+    for pid, pts in endpoints.items():
+        own = {(r, c) for r in range(k) for c in range(k) if pipes2[r][c] == pid}
+        if _fix_bfs(pts[0], pts[1], all_cells - own, k) is None:
+            if full_solution:
+                return ("full", full_solution)
+            break
+    return ("fix", fix)
+
+# --- ROBLOX ASSET DOWNLOADER (added) -----------------------------------------
+# Downloads any Roblox asset by ID or link into Forsakengen_Downloads/.
+# Strategy, in order: direct delivery (public assets) -> the game-client batch
+# route with YOUR own places as context (restricted audio/animations; needs
+# robloxtoken.txt next to this file, buys nothing) -> the marketplace trick
+# (free items get bought with your own token, R$0 only, never spends Robux)
+# -> Roblox's official thumbnail render for image-type assets.
+
+import re
+import json
+import urllib.error
+
+_RBLX_DIR = os.path.dirname(os.path.abspath(__file__))
+RBLX_TOKEN_FILE = os.path.join(_RBLX_DIR, "robloxtoken.txt")
+RBLX_TOKEN_FILE2 = os.path.join(_RBLX_DIR, ".roblosecurity")
+RBLX_DOWNLOAD_DIR = os.path.join(_RBLX_DIR, "Forsakengen_Downloads")
+RBLX_MAX_SIZE = 1 * 1024 * 1024 * 1024
+RBLX_BATCH_ROUTE = "https://assetdelivery.roblox.com/v2/assets/batch"
+RBLX_BATCH_FALLBACK_PLACE = "1818"  # Roblox-owned public place, last-resort context
+RBLX_BATCH_TYPE_NAMES = {
+    1: "Image", 2: "TShirt", 3: "Audio", 4: "Mesh", 5: "Lua", 8: "Font",
+    9: "Place", 10: "Model", 11: "Shirt", 12: "Pants", 13: "Decal",
+    21: "Badge", 24: "Animation", 34: "GamePass", 40: "MeshPart",
+    62: "Video", 64: "Bundle",
+}
+RBLX_ASSET_TYPE_NAMES = {
+    1: "Image", 2: "T-Shirt", 3: "Audio", 4: "Mesh", 5: "Script", 8: "Font",
+    9: "Place", 10: "Model", 11: "Shirt", 12: "Pants", 13: "Decal",
+    21: "Badge", 24: "Animation", 34: "Game Pass", 40: "MeshPart",
+    62: "Video", 64: "Bundle",
+}
+RBLX_ERROR_HINTS = {
+    5: "Asset does not exist (wrong ID or deleted).",
+    10: "Asset is not available (moderated, private or not publicly distributed).",
+    11: "Roblox requires authentication for this asset.",
+}
+RBLX_IMAGE_TYPE_IDS = {1, 2, 11, 12, 13}
+
+
+def rblx_parse_asset_id(text):
+    """Asset ID from a bare number, a roblox.com link, or rbxassetid://."""
+    text = str(text).strip()
+    if text.isdigit():
+        return text
+    match = (re.search(r"rbxassetid://(\d+)", text, re.IGNORECASE)
+             or re.search(r"(?:library|catalog|game-pass|badge|bundle|asset)/(\d+)", text)
+             or re.search(r"[?&]id=(\d+)", text))
+    if match:
+        return match.group(1)
+    match = re.search(r"\b(\d{6,})\b", text)
+    return match.group(1) if match else None
+
+
+def rblx_safe_name(name):
+    clean = re.sub(r'[\\/*?:"<>|]', "", name).strip()
+    return clean if clean else "Unknown"
+
+
+def rblx_read_token_file(path):
+    """First non-empty, non-comment line of a token file, or None. Never logged."""
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if line and not line.startswith("#"):
+                    return line
+    except OSError:
+        pass
+    return None
+
+
+def rblx_http(url, headers=None, data=None, method="GET", timeout=25):
+    """One HTTP request. Returns (status, headers_dict, body_bytes); status 0
+    means a connection-level failure. HTTP error bodies are returned too."""
+    req = urllib.request.Request(url, headers=headers or {}, data=data, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return resp.status, dict(resp.headers), resp.read()
+    except urllib.error.HTTPError as e:
+        body = b""
+        try:
+            body = e.read()
+        except Exception:
+            pass
+        return e.code, dict(e.headers or {}), body
+    except (urllib.error.URLError, OSError, TimeoutError) as e:
+        return 0, {}, str(e).encode("utf-8", "replace")
+
+
+def rblx_stream(url, headers, filepath):
+    """GET + chunked stream to file (redirects followed). Returns a dict with
+    ok, head (first bytes), error, ctype, status and body (for error JSONs)."""
+    out = {"ok": False, "head": None, "error": None, "ctype": "", "status": 0, "body": b""}
+    try:
+        req = urllib.request.Request(url, headers=headers or {})
+        with urllib.request.urlopen(req, timeout=60) as resp:
+            out["status"] = resp.status
+            out["ctype"] = resp.headers.get("Content-Type", "")
+            head = b""
+            total = 0
+            with open(filepath, "wb") as f:
+                while True:
+                    chunk = resp.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    if len(head) < 64:
+                        head += chunk[:64 - len(head)]
+                    total += len(chunk)
+                    if total > RBLX_MAX_SIZE:
+                        out["error"] = f"Asset is over {RBLX_MAX_SIZE // (1024 * 1024)} GB. Refusing."
+                        return out
+                    f.write(chunk)
+            if total == 0:
+                out["error"] = "Roblox returned an empty file."
+                return out
+            out["ok"] = True
+            out["head"] = head
+            return out
+    except urllib.error.HTTPError as e:
+        out["status"] = e.code
+        try:
+            out["body"] = e.read()
+        except Exception:
+            pass
+        out["error"] = f"HTTP {e.code}"
+        return out
+    except (urllib.error.URLError, OSError, TimeoutError) as e:
+        out["error"] = f"Connection error during download: {e}"
+        return out
+
+
+def rblx_sniff_ext(head, content_type, type_id):
+    """File extension from magic bytes, then Content-Type, then asset type."""
+    if head.startswith(b"\x89PNG"): return ".png"
+    if head.startswith(b"\xff\xd8\xff"): return ".jpg"
+    if head.startswith(b"GIF8"): return ".gif"
+    if head.startswith(b"OggS"): return ".ogg"
+    if head.startswith(b"ID3") or (len(head) > 2 and head[0] == 0xFF and head[1] & 0xE0 == 0xE0):
+        return ".mp3"
+    if head[:4] == b"RIFF": return ".wav" if head[8:12] == b"WAVE" else ".avi"
+    if head[:4] == b"\x1aE\xdf\xa3": return ".webm"
+    if len(head) > 12 and head[4:8] == b"ftyp": return ".mp4"
+    if head.startswith(b"\x00\x01\x00\x00") or head.startswith(b"OTTO"): return ".ttf"
+    if head.startswith(b"<roblox") or head.startswith(b"<?xml"):
+        return ".rbxl" if type_id == 9 else ".rbxm"
+    if len(head) > 4 and head[0] == 0x01 and head[2] == 0x02 and head[3] == 0x00:
+        return ".mesh"
+    ct = (content_type or "").split(";")[0].strip().lower()
+    ct_map = {"image/png": ".png", "image/jpeg": ".jpg", "image/webp": ".webp",
+              "image/bmp": ".bmp", "audio/ogg": ".ogg", "audio/mpeg": ".mp3",
+              "audio/wav": ".wav", "audio/x-wav": ".wav", "audio/midi": ".mid",
+              "audio/flac": ".flac", "video/mp4": ".mp4", "video/webm": ".webm",
+              "text/xml": ".rbxm", "application/xml": ".rbxm"}
+    ext = ct_map.get(ct)
+    if ext:
+        return ".rbxl" if ext == ".rbxm" and type_id == 9 else ext
+    if ct == "text/plain": return ".lua" if type_id == 5 else ".txt"
+    return ".rbxl" if type_id == 9 else (".rbxm" if type_id == 10 else ".bin")
+
+
+def rblx_json(body):
+    try:
+        return json.loads(body.decode("utf-8", "replace"))
+    except Exception:
+        return {}
+
+
+def rblx_asset_meta(asset_id, headers):
+    """Best-effort marketplace info: name, type_id, exists, product_id, price,
+    seller_id, is_public_domain."""
+    meta = {"name": None, "type_id": None, "exists": None, "product_id": 0,
+            "price": None, "seller_id": None, "is_public_domain": False}
+    status, _hdrs, body = rblx_http(f"https://economy.roblox.com/v2/assets/{asset_id}/details",
+                                    headers=headers)
+    if status == 200:
+        data = rblx_json(body)
+        meta.update({
+            "name": data.get("Name"),
+            "type_id": data.get("AssetTypeId"),
+            "exists": True,
+            "product_id": data.get("ProductId") or 0,
+            "price": data.get("Price"),
+            "seller_id": (data.get("Creator") or {}).get("Id"),
+            "is_public_domain": bool(data.get("IsPublicDomain")),
+        })
+    elif status in (400, 404):
+        meta["exists"] = False
+    return meta
+
+
+def rblx_download_direct(asset_id, headers, type_id, name, work_dir):
+    """One asset-delivery attempt. Returns (filepath, filename, error, status)."""
+    temp_path = os.path.join(work_dir, f"rblx_asset_{asset_id}_{time.time_ns()}.part")
+    r = rblx_stream(f"https://assetdelivery.roblox.com/v1/asset/?id={asset_id}",
+                    headers, temp_path)
+    if r["ok"]:
+        ext = rblx_sniff_ext(r["head"], r["ctype"], type_id)
+        filename = rblx_safe_name(name or f"roblox_asset_{asset_id}") + ext
+        filepath = os.path.join(work_dir, filename)
+        os.replace(temp_path, filepath)
+        return filepath, filename, "", 200
+    if os.path.exists(temp_path):
+        try: os.remove(temp_path)
+        except OSError: pass
+    roblox_message = ""
+    try:
+        err = (rblx_json(r["body"]).get("errors") or [{}])[0]
+        roblox_message = (RBLX_ERROR_HINTS.get(err.get("code")) or err.get("message") or "").strip()
+    except (AttributeError, IndexError):
+        pass
+    return None, None, (roblox_message or r["error"] or "HTTP error"), r["status"]
+
+
+def rblx_own_place_ids(headers):
+    """Place ids the token owner can build in (their games' root places)."""
+    status, _hdrs, body = rblx_http("https://users.roblox.com/v1/users/authenticated",
+                                    headers=headers)
+    if status != 200:
+        return []
+    user_id = rblx_json(body).get("id")
+    if not user_id:
+        return []
+    for access_filter in ("All", "Public"):
+        status, _hdrs, body = rblx_http(
+            f"https://games.roblox.com/v2/users/{user_id}/games"
+            f"?accessFilter={access_filter}&sortOrder=Asc&limit=50", headers=headers)
+        if status != 200:
+            continue
+        places = [str(g["rootPlace"]["id"]) for g in (rblx_json(body).get("data") or [])
+                  if isinstance(g, dict) and isinstance(g.get("rootPlace"), dict)
+                  and g["rootPlace"].get("id")]
+        if places:
+            return places[:3]
+    return []
+
+
+def rblx_try_batch(asset_id, type_id, name, auth_token, work_dir):
+    """Game-client style delivery: v2/assets/batch with a place context. Tries
+    the token owner's own places first (Studio-equivalent access to Creator
+    Store assets), then a public place. Returns (filepath, filename)."""
+    asset_type = RBLX_BATCH_TYPE_NAMES.get(type_id)
+    if not asset_type:
+        return None, None
+    payload = json.dumps([{"assetId": int(asset_id), "assetType": asset_type,
+                           "requestId": "0"}]).encode()
+    base_headers = {
+        "User-Agent": "Roblox/WinInet",
+        "Content-Type": "application/json",
+        "Accept": "*/*",
+        "Roblox-Browser-Asset-Request": "false",
+        "Cookie": f".ROBLOSECURITY={auth_token}",
+    }
+    place_ids = rblx_own_place_ids(base_headers)
+    if RBLX_BATCH_FALLBACK_PLACE not in place_ids:
+        place_ids.append(RBLX_BATCH_FALLBACK_PLACE)
+    for place_id in place_ids:
+        headers = {**base_headers, "Roblox-Place-Id": place_id}
+        for _attempt in range(2):
+            status, _hdrs, body = rblx_http(RBLX_BATCH_ROUTE, headers=headers,
+                                            data=payload, method="POST")
+            if status == 429:
+                time.sleep(1.2)
+                continue
+            if status != 200:
+                break
+            try:
+                location = ((json.loads(body.decode("utf-8", "replace")) or [{}])[0]
+                            .get("locations") or [{}])[0].get("location")
+            except (ValueError, IndexError, AttributeError):
+                location = None
+            if not location:
+                break
+            temp_path = os.path.join(work_dir, f"rblx_batch_{asset_id}_{time.time_ns()}.part")
+            r = rblx_stream(location, {"User-Agent": "Roblox/WinInet"}, temp_path)
+            if r["ok"]:
+                ext = rblx_sniff_ext(r["head"], r["ctype"], type_id)
+                filename = rblx_safe_name(name or f"roblox_asset_{asset_id}") + ext
+                filepath = os.path.join(work_dir, filename)
+                os.replace(temp_path, filepath)
+                return filepath, filename
+            if os.path.exists(temp_path):
+                try: os.remove(temp_path)
+                except OSError: pass
+            break
+        time.sleep(0.4)
+    return None, None
+
+
+def rblx_csrf(headers):
+    """X-CSRF-TOKEN for authenticated POSTs: Roblox hands it out on the 403."""
+    _status, resp_headers, _body = rblx_http("https://auth.roblox.com/v2/login",
+                                             headers=headers, data=b"", method="POST")
+    return resp_headers.get("x-csrf-token") or resp_headers.get("X-CSRF-TOKEN")
+
+
+def rblx_buy_free(asset_id, headers, meta):
+    """Buy a FREE marketplace item with the user's own token, after which
+    asset delivery serves it. R$0 only - the price is checked here AND
+    revalidated server-side (expectedPrice), so this never spends Robux.
+    Returns (bought, note)."""
+    product_id, price, seller_id = meta["product_id"], meta["price"], meta["seller_id"]
+    if not product_id:
+        return False, ""
+    if price not in (0, None):
+        return False, (f"\nThis asset costs R${price} on the marketplace - buy it yourself "
+                       "first; this never spends your Robux.")
+    csrf = rblx_csrf(headers)
+    if not csrf:
+        return False, "\nCouldn't get a CSRF token (token expired? refresh robloxtoken.txt)."
+    payload = json.dumps({"expectedCurrency": 1, "expectedPrice": 0,
+                          "expectedSellerId": seller_id or 0}).encode()
+    status, _hdrs, body = rblx_http(
+        f"https://economy.roblox.com/v1/purchases/products/{product_id}",
+        headers={**headers, "X-CSRF-TOKEN": csrf}, data=payload, method="POST")
+    data = rblx_json(body)
+    if status == 200 and data.get("purchased"):
+        return True, ""
+    err_msg = str(data.get("errorMessage") or "")[:200]
+    low = err_msg.lower()
+    if "price" in low:
+        return False, ("\nThis asset costs Robux on the marketplace - buy it yourself "
+                       "first; this never spends your Robux.")
+    if "already" in low and "own" in low:
+        return True, ""  # owned but delivery refused: let the retry decide
+    return False, ""
+
+
+def rblx_thumbnail_render(asset_id, headers, name, work_dir):
+    """Official 420x420 render for image-type assets, or None."""
+    status, _hdrs, body = rblx_http(
+        f"https://thumbnails.roblox.com/v1/assets?assetIds={asset_id}"
+        "&size=420x420&format=Png&isCircular=false", headers=headers)
+    if status != 200:
+        return None
+    try:
+        image_url = ((rblx_json(body).get("data") or [{}])[0].get("imageUrl"))
+    except (IndexError, AttributeError):
+        return None
+    if not image_url:
+        return None
+    temp_path = os.path.join(work_dir, f"rblx_render_{asset_id}_{time.time_ns()}.png")
+    r = rblx_stream(image_url, headers, temp_path)
+    if r["ok"] and (r["head"] or b"").startswith(b"\x89PNG"):
+        filename = rblx_safe_name(name or f"roblox_asset_{asset_id}") + ".png"
+        filepath = os.path.join(work_dir, filename)
+        os.replace(temp_path, filepath)
+        return filepath, filename
+    if os.path.exists(temp_path):
+        try: os.remove(temp_path)
+        except OSError: pass
+    return None
+
+
+def fetch_roblox_asset(asset_id, work_dir=None):
+    """Downloads a Roblox asset's raw bytes (any type).
+    Returns (filepath, filename, type_label, note) on success, or
+    (None, None, None, error_message) on failure."""
+    work_dir = work_dir or RBLX_DOWNLOAD_DIR
+    os.makedirs(work_dir, exist_ok=True)
+    auth_token = rblx_read_token_file(RBLX_TOKEN_FILE) or rblx_read_token_file(RBLX_TOKEN_FILE2)
+    headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}
+    if auth_token:
+        headers["Cookie"] = f".ROBLOSECURITY={auth_token}"
+
+    meta = rblx_asset_meta(asset_id, headers)
+    type_id = meta["type_id"]
+    type_label = RBLX_ASSET_TYPE_NAMES.get(type_id, f"type {type_id}" if type_id else "unknown type")
+    if meta["exists"] is False:
+        return None, None, None, f"Asset {asset_id} does not exist (wrong ID or deleted)."
+
+    filepath, filename, error, status_code = rblx_download_direct(
+        asset_id, headers, type_id, meta["name"], work_dir)
+    if filepath:
+        return filepath, filename, type_label, ""
+
+    if auth_token:
+        filepath, filename = rblx_try_batch(asset_id, type_id, meta["name"], auth_token, work_dir)
+        if filepath:
+            return filepath, filename, type_label, "Fetched via Roblox's game-client route."
+
+    purchase_note = ""
+    if auth_token and meta["product_id"]:
+        bought, purchase_note = rblx_buy_free(asset_id, headers, meta)
+        if bought:
+            filepath, filename, error, status_code = rblx_download_direct(
+                asset_id, headers, type_id, meta["name"], work_dir)
+            if filepath:
+                return filepath, filename, type_label, "Free marketplace item - bought it (R$0), then downloaded."
+    elif not auth_token and meta["product_id"]:
+        purchase_note = ("\nThis asset is on the Roblox marketplace - put your .ROBLOSECURITY token in "
+                         "robloxtoken.txt (next to Forsakengen.py) and free items can be fetched.")
+
+    if type_id in RBLX_IMAGE_TYPE_IDS or type_id is None:
+        render = rblx_thumbnail_render(asset_id, headers, meta["name"], work_dir)
+        if render:
+            return render[0], render[1], type_label + " (render)", (
+                "Original file bytes are auth-gated - saved Roblox's official 420x420 render instead.")
+
+    hint = ""
+    if status_code in (401, 403) and not auth_token:
+        hint = ("\nTip: put your .ROBLOSECURITY token in robloxtoken.txt next to Forsakengen.py "
+                "to fetch assets you have access to.")
+    elif status_code in (401, 403):
+        hint = "\n(Token loaded - tried direct, game-client and marketplace routes.)"
+    private_note = ""
+    if (meta["exists"] and not meta["product_id"] and meta["price"] is None
+            and not meta["is_public_domain"]):
+        private_note = ("\nIt's fully private: Roblox serves it only to its owner. Downloader bots that "
+                        "do return such assets serve their own cached or re-uploaded copies - worth "
+                        "trying there, or ask the owner to make it public.")
+    error = (f"Couldn't download Roblox asset {asset_id}.\nReason: {error}"
+             f"{purchase_note}{hint}{private_note}")
+    return None, None, None, error
+
 class ScreenSelector:
     def __init__(self, parent, callback):
         self.parent = parent
@@ -748,6 +1460,9 @@ class BotApp(ctk.CTk):
 
         self.btn_solve = ctk.CTkButton(self, text="2. Solve Puzzle (F8)", command=self.solve_current, height=40, font=("Arial", 14, "bold"), fg_color="#2b712b")
         self.btn_solve.pack(pady=5)
+
+        self.btn_rblx = ctk.CTkButton(self, text="3. Download Roblox Asset", command=self.download_roblox_asset, height=40, fg_color="#71552b")
+        self.btn_rblx.pack(pady=5)
 
         self.size_frame = ctk.CTkFrame(self, fg_color="transparent")
         self.size_frame.pack(pady=5)
@@ -896,6 +1611,43 @@ class BotApp(ctk.CTk):
         self.set_status("Solving...", "#55ff55")
         threading.Thread(target=self._run_solve, daemon=True).start()
 
+    def download_roblox_asset(self):
+        if getattr(self, "rblx_busy", False):
+            self.log("Roblox download already running.")
+            return
+        from tkinter import simpledialog
+        asset = simpledialog.askstring(
+            "Roblox Asset Downloader",
+            "Asset ID or link (library/catalog/rbxassetid://):", parent=self)
+        if not asset:
+            return
+        threading.Thread(target=self._rblx_worker, args=(asset,), daemon=True).start()
+
+    def _rblx_worker(self, asset):
+        self.rblx_busy = True
+        try:
+            asset_id = rblx_parse_asset_id(asset)
+            if not asset_id:
+                self.log(f"Roblox download: couldn't find an asset ID in {str(asset)[:100]}")
+                return
+            self.log(f"Roblox asset {asset_id}: fetching...")
+            filepath, filename, type_label, note = fetch_roblox_asset(asset_id, RBLX_DOWNLOAD_DIR)
+            if filepath:
+                self.log(f"Saved {filename} ({type_label}) -> {filepath}")
+                if note:
+                    self.log(note)
+                try:
+                    if sys.platform == "win32":
+                        os.startfile(RBLX_DOWNLOAD_DIR)
+                except Exception:
+                    pass
+            else:
+                self.log(note or "Roblox download failed.")
+        except Exception as e:
+            self.log(f"Roblox download error: {e}")
+        finally:
+            self.rblx_busy = False
+
     def _run_solve(self):
         self.log("Taking screenshot and scanning...")
         try:
@@ -937,13 +1689,27 @@ class BotApp(ctk.CTk):
                 return False
 
             solve_t0 = time.time()
-            solution = FlowSolver.solve(raw_grid, time_limit=8.0)
-            if not solution:
-                self.log("Solution not found (no solution or solver timed out).")
+            full = FlowSolver.solve(raw_grid, time_limit=8.0)
+            pipes, endpoints = read_pipe_grid(img, geom, raw_grid)
+            mode, solution = plan_draw(pipes, endpoints, full)
+            if mode == "none":
+                self.log("Solution not found (no solution or solver timed out), and no stranded "
+                         "pair can be connected through the empty cells.")
                 self.set_status("No solution", "#ff5555")
                 cv2.imwrite("debug_board.png", debug_img)
                 return False
-            self.log(f"Solved in {time.time() - solve_t0:.2f}s. Drawing lines...")
+            if mode == "done":
+                self.log("Every pair is already connected on the board - nothing to draw.")
+                self.set_status("Done", "#55ff55")
+                return True
+            if mode == "fix":
+                self.log("Board already has pipes on it - keeping them and drawing "
+                         f"only stranded pair(s) {sorted(solution)}.")
+            elif existing_pipe_cells(pipes, endpoints) > 0:
+                self.log("Some pair(s) are walled in by the pipes on the board - "
+                         "redrawing the whole board as a last resort.")
+            else:
+                self.log(f"Solved in {time.time() - solve_t0:.2f}s. Drawing lines...")
 
             cv2.imwrite("debug_board.png", draw_solution(debug_img, solution, dot_coords, geom))
 
@@ -951,54 +1717,84 @@ class BotApp(ctk.CTk):
                 windows = gw.getWindowsWithTitle('Roblox')
                 if windows:
                     windows[0].activate()
-                    time.sleep(0.2)
+                    time.sleep(0.45)
             except Exception: pass
 
-            for color_id, path in solution.items():
-                if self.panic.is_set(): break
-                start_cell, end_cell = path[0], path[-1]
-                start_x, start_y = dot_coords.get(start_cell) or cell_center(geom, *start_cell)
-                end_x, end_y = dot_coords.get(end_cell) or cell_center(geom, *end_cell)
+            def draw_pairs(draw_sol):
+                drawn = []
+                for color_id, path in draw_sol.items():
+                    if self.panic.is_set(): break
+                    start_cell, end_cell = path[0], path[-1]
+                    start_x, start_y = dot_coords.get(start_cell) or cell_center(geom, *start_cell)
+                    end_x, end_y = dot_coords.get(end_cell) or cell_center(geom, *end_cell)
 
-                start_x += x + random.randint(-2, 2)
-                start_y += y + random.randint(-2, 2)
-                end_x += x + random.randint(-2, 2)
-                end_y += y + random.randint(-2, 2)
+                    start_x += x + random.randint(-2, 2)
+                    start_y += y + random.randint(-2, 2)
+                    end_x += x + random.randint(-2, 2)
+                    end_y += y + random.randint(-2, 2)
 
-                pydirectinput.mouseUp(button='left')
-                win32api.mouse_event(win32con.MOUSEEVENTF_LEFTUP, 0, 0, 0, 0)
-                time.sleep(0.02)
-                smooth_move(start_x, start_y)
-                time.sleep(0.02)
+                    pydirectinput.mouseUp(button='left')
+                    win32api.mouse_event(win32con.MOUSEEVENTF_LEFTUP, 0, 0, 0, 0)
+                    time.sleep(0.02)
+                    smooth_move(start_x, start_y)
+                    time.sleep(0.02)
 
-                pydirectinput.mouseDown(button='left')
-                time.sleep(0.03)
-                pydirectinput.moveRel(random.randint(2, 4), random.randint(2, 4))
-                time.sleep(0.01)
+                    pydirectinput.mouseDown(button='left')
+                    time.sleep(0.03)
+                    pydirectinput.moveRel(random.randint(2, 4), random.randint(2, 4))
+                    time.sleep(0.01)
 
-                aborted = False
-                for (r, c) in path[1:-1]:
-                    if self.panic.is_set():
-                        aborted = True
-                        break
-                    target_x, target_y = cell_center(geom, r, c)
-                    smooth_drag(target_x + x, target_y + y, self.panic.is_set)
-                    time.sleep(DRAG_SETTLE)
-
-                if not aborted:
-                    if self.panic.is_set(): aborted = True
-                    else:
-                        smooth_drag(end_x, end_y, self.panic.is_set)
+                    aborted = False
+                    for (r, c) in path[1:-1]:
+                        if self.panic.is_set():
+                            aborted = True
+                            break
+                        target_x, target_y = cell_center(geom, r, c)
+                        smooth_drag(target_x + x, target_y + y, self.panic.is_set)
                         time.sleep(DRAG_SETTLE)
 
-                pydirectinput.mouseUp(button='left')
-                win32api.mouse_event(win32con.MOUSEEVENTF_LEFTUP, 0, 0, 0, 0)
-                time.sleep(0.05)
+                    if not aborted:
+                        if self.panic.is_set(): aborted = True
+                        else:
+                            smooth_drag(end_x, end_y, self.panic.is_set)
+                            time.sleep(DRAG_SETTLE)
 
-                if aborted:
-                    self.log("Drag aborted (F9) - mouse released.")
+                    pydirectinput.mouseUp(button='left')
+                    win32api.mouse_event(win32con.MOUSEEVENTF_LEFTUP, 0, 0, 0, 0)
+                    time.sleep(0.05)
+
+                    if aborted:
+                        self.log("Drag aborted (F9) - mouse released.")
+                        break
+                    self.log(f"Pair {color_id}: {route_dirs(path)}")
+                    drawn.append(color_id)
+                return drawn
+
+            draw_pairs(solution)
+
+            # Verify what actually landed on the board and redraw any pair
+            # whose drag did not register - this is what used to leave some
+            # pairs stranded with a "Done." log.
+            leftover = None
+            for check_i in range(2):
+                if self.panic.is_set(): break
+                img2 = take_screenshot(x, y, w, h)
+                raw2, dots2, dbg2, geom2 = detect_board(img2, self.grid_size)
+                if raw2 is None or len(raw2) != len(raw_grid):
+                    self.log("Check pass: board re-read failed - skipping verification.")
                     break
-                self.log(f"Pair {color_id}: {route_dirs(path)}")
+                pipes2, ends2 = read_pipe_grid(img2, geom2, raw2)
+                fix2 = connect_missing_pairs(pipes2, ends2)
+                if not fix2:
+                    leftover = None
+                    break
+                leftover = sorted(fix2)
+                self.log(f"Check pass: pair(s) {leftover} did not register - drawing them again.")
+                cv2.imwrite("debug_board.png", draw_solution(dbg2, fix2, dots2, geom2))
+                draw_pairs(fix2)
+            if leftover:
+                self.log(f"Pair(s) {leftover} are still stranded (walled in by the pipes "
+                         "on the board) - press Solve once more for a full redraw.")
 
             if self.panic.is_set(): self.set_status("Stopped (F9)", "#ff5555")
             else:
