@@ -463,6 +463,24 @@ def _find_dots(board_img):
         smaller = [a for a in areas if a <= 2.2 * med]
         if smaller: med = float(np.median(smaller))
 
+    # Pipe-merged dots: when a pair is already piped, its dots merge with the
+    # pipe (and the dark route tint the game paints over completed pairs) into
+    # one huge blob that no round-blob pass accepts and whose area also
+    # exceeds the split path's cap. Recover them in two steps: keep only the
+    # bright route pixels (the tint's V sits ~73-90, the route >= 160), then
+    # strip the pipes with an opening sized between the pipe width and the
+    # dot diameter (pipe ~0.63 x dot here), which leaves each dot as an
+    # isolated disc that the digit check vets.
+    med_guess = med if med > 0 else max(800.0, board_area * 0.005)
+    dot_d = 2.0 * math.sqrt(med_guess / math.pi)
+    ksz = int(dot_d * 0.72)
+    ksz += (ksz + 1) % 2
+    ksz = max(11, min(61, ksz))
+    bright = cv2.bitwise_and(mask_dot, cv2.inRange(hsv, np.array([0, 0, 130]), np.array([180, 255, 255])))
+    strip = cv2.morphologyEx(
+        bright, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (ksz, ksz)))
+    cand7 = [t for t in round_blobs(strip) if has_digit(t[2])]
+
     dots = []
     taken = []
     for cnt, area, rect in cand1 + cand2 + cand3 + cand4:
@@ -484,6 +502,13 @@ def _find_dots(board_img):
         if pieces:
             dots.extend(pieces)
             taken.extend(p[3] for p in pieces)
+    for cnt, area, rect in cand7:
+        # Dots dug out of their own pipes by the strip pass.
+        if overlaps(rect, taken): continue
+        cc = moments_cxcy(cnt)
+        if cc is None: continue
+        dots.append((cc[0], cc[1], area, rect, median_color(cnt, area)))
+        taken.append(rect)
     dots = keep_dot_scale(dots)
 
     out = []
@@ -688,6 +713,279 @@ def route_dirs(path):
     step = {(0, 1): "R", (0, -1): "L", (1, 0): "D", (-1, 0): "U"}
     return " ".join(step[(r2 - r1, c2 - c1)] for (r1, c1), (r2, c2) in zip(path, path[1:]))
 
+# --- MISSING-PAIR FIX PASS (added) -------------------------------------------
+# The full-coverage solver needs a blank board. When a puzzle is already
+# half-piped (or a drag failed halfway), this pass reads the pipes that are
+# on the board, keeps them, and only connects the pairs that are still
+# stranded - through the empty cells, plus the pair's own leftover segments
+# (the game resets those when you re-drag from its dot). plan_draw() decides
+# which mode to use, and _run_solve re-checks the board after drawing so a
+# drag that did not register gets redrawn instead of being lost.
+
+def _patch_pipe_color(img, cx, cy, rad):
+    """Color of whatever is painted in this cell, or None when the cell is the
+    plain dark board. Uses the brighter pixels of the center patch, so a pipe
+    bend that only covers part of the cell still reads as its color while the
+    dark board texture never does."""
+    patch = img[max(0, cy - rad):cy + rad, max(0, cx - rad):cx + rad]
+    if not patch.size:
+        return None
+    flat = patch.reshape(-1, 3).astype(float)
+    bright = flat[flat.max(axis=1) >= 40]
+    if bright.shape[0] < max(12, int(0.04 * flat.shape[0])):
+        return None
+    return np.median(bright, axis=0)
+
+
+def _match_pipe_pair(sample, refs):
+    """Best pair id for a cell color among (pair_id, color) references, or 0.
+    Chromaticity is brightness-independent, so a shaded pipe still matches its
+    dot; hard Euclidean + brightness gates keep dark board noise from
+    matching anything."""
+    best = None
+    for pid, ref in refs:
+        eu = float(np.sqrt(np.sum((sample - ref) ** 2)))
+        if eu >= 150:
+            continue
+        cs = sample / max(float(np.sum(sample)), 1.0)
+        cr = ref / max(float(np.sum(ref)), 1.0)
+        cd = float(np.sqrt(np.sum((cs - cr) ** 2)))
+        if cd >= 0.11:
+            continue
+        key = (round(cd, 4), round(eu, 1))
+        if best is None or key < best[0]:
+            best = (key, pid)
+    return best[1] if best else 0
+
+
+def read_pipe_grid(img, geom, raw_grid):
+    """Classify every cell: 0 = empty, pair_id = that pair's pipe or dot.
+    Returns (pipes, endpoints) with endpoints[pair_id] = [(row, col), ...]."""
+    k = len(raw_grid)
+    rad = max(4, int(0.18 * min(geom.get("cell_w", 1), geom.get("cell_h", 1))))
+    pipes = [[0] * k for _ in range(k)]
+    endpoints = {}
+    pair_colors = {}
+    for r in range(k):
+        for c in range(k):
+            pid = int(raw_grid[r][c])
+            if pid:
+                pipes[r][c] = pid
+                endpoints.setdefault(pid, []).append((r, c))
+                cx, cy = cell_center(geom, r, c)
+                patch = img[max(0, cy - rad):cy + rad, max(0, cx - rad):cx + rad]
+                if patch.size:
+                    pair_colors.setdefault(pid, []).append(np.median(patch.reshape(-1, 3), axis=0))
+
+    def refs():
+        return [(pid, col) for pid in sorted(pair_colors) for col in pair_colors[pid]]
+
+    # Pass 1: match every unpainted cell against the dot colors. Cells that
+    # pass but lose the best-match vote stay candidates for pass 2.
+    sampled = []
+    for r in range(k):
+        for c in range(k):
+            if pipes[r][c]:
+                continue
+            cx, cy = cell_center(geom, r, c)
+            sample = _patch_pipe_color(img, cx, cy, rad)
+            if sample is None:
+                continue
+            sampled.append(((r, c), sample))
+            pid = _match_pipe_pair(sample, refs())
+            if pid:
+                pipes[r][c] = pid
+    # Pass 2: region growing - cells painted in pass 1 become extra color
+    # references for their pair, which also catches pipes rendered in a
+    # different shade than their dots.
+    for pid in sorted(pair_colors):
+        cols = [s for (rc, s) in sampled if pipes[rc[0]][rc[1]] == pid]
+        if cols:
+            pair_colors[pid].append(np.median(np.array(cols), axis=0))
+    for (r, c), sample in sampled:
+        if pipes[r][c]:
+            continue
+        pid = _match_pipe_pair(sample, refs())
+        if pid:
+            pipes[r][c] = pid
+    return pipes, endpoints
+
+
+def _fix_bfs(a, b, blocked, k):
+    """Shortest path a->b through cells not in blocked (a and b always pass)."""
+    if a == b:
+        return [a]
+    prev = {a: None}
+    dq = deque([a])
+    while dq:
+        cur = dq.popleft()
+        r, c = cur
+        for dr, dc in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+            nxt = (r + dr, c + dc)
+            if not (0 <= nxt[0] < k and 0 <= nxt[1] < k) or nxt in prev or nxt in blocked:
+                continue
+            prev[nxt] = cur
+            if nxt == b:
+                path = [nxt]
+                while prev[path[-1]] is not None:
+                    path.append(prev[path[-1]])
+                return path[::-1]
+            dq.append(nxt)
+    return None
+
+
+def _fix_candidates(a, b, blocked_set, allowed, k, max_paths=24, node_budget=40000):
+    """Candidate paths a->b, shortest first: the plain BFS shortest path
+    (identical to the old behaviour) plus longer alternatives found by a
+    bounded DFS, so the connector can backtrack when the shortest path would
+    wall in a later pair. blocked_set = cells that may not be entered;
+    allowed = cells that may be used as intermediate steps (b always ends)."""
+    cands = [p for p in (_fix_bfs(a, b, blocked_set, k),) if p]
+    if not cands:
+        return []
+    seen = {tuple(p) for p in cands}
+    paths = []
+    budget = [node_budget]
+
+    def dfs(cur, path, slack):
+        if budget[0] <= 0 or len(paths) >= max_paths:
+            return
+        budget[0] -= 1
+        if cur == b:
+            if tuple(path) not in seen:
+                seen.add(tuple(path))
+                paths.append(path[:])
+            return
+        r, c = cur
+        if len(path) - 1 + abs(r - b[0]) + abs(c - b[1]) > l0 + slack:
+            return
+        for dr, dc in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+            nxt = (r + dr, c + dc)
+            if (0 <= nxt[0] < k and 0 <= nxt[1] < k and nxt not in on_path
+                    and (nxt == b or nxt in allowed)):
+                on_path.add(nxt)
+                path.append(nxt)
+                dfs(nxt, path, slack)
+                path.pop()
+                on_path.discard(nxt)
+                if len(paths) >= max_paths or budget[0] <= 0:
+                    return
+
+    l0 = len(cands[0]) - 1 if cands else 0
+    for slack in (0, 2, 4, 6, 9, 12, 16, 25):
+        if len(paths) >= max_paths or budget[0] <= 0:
+            break
+        on_path = {a}
+        dfs(a, [a], slack)
+    paths.sort(key=len)
+    cands.extend(paths)
+    return cands
+
+
+def connect_missing_pairs(pipes, endpoints):
+    """Paths for pairs whose dots are not linked yet: routes through empty
+    cells plus the pair's own leftover pipe cells, keeping every other pair
+    intact. Tries alternative routes and backtracks when one pair's shortest
+    path would wall in another. Returns {pair_id: [(row, col), ...]} (empty =
+    nothing missing / nothing connectable) or None when a pair does not have
+    exactly two dots."""
+    k = len(pipes)
+    all_cells = {(r, c) for r in range(k) for c in range(k)}
+    pair_cells = {}
+    for r in range(k):
+        for c in range(k):
+            if pipes[r][c]:
+                pair_cells.setdefault(pipes[r][c], set()).add((r, c))
+    missing = []
+    for pid, pts in endpoints.items():
+        if len(pts) != 2:
+            return None
+        own = pair_cells.get(pid, set())
+        if _fix_bfs(pts[0], pts[1], all_cells - own, k) is None:
+            missing.append(pid)
+    missing.sort(key=lambda p: (abs(endpoints[p][0][0] - endpoints[p][1][0])
+                                + abs(endpoints[p][0][1] - endpoints[p][1][1])))
+    blocked_base = {(r, c) for r in range(k) for c in range(k) if pipes[r][c]}
+    results = {}
+    steps = [2000]
+
+    def solve(i, blocked):
+        if i == len(missing):
+            return True
+        if steps[0] <= 0:
+            return False
+        steps[0] -= 1
+        pid = missing[i]
+        a, b = endpoints[pid]
+        own = pair_cells.get(pid, set())
+        free = (all_cells - blocked) | own
+        for path in _fix_candidates(a, b, (blocked - own) - {a, b}, free, k):
+            results[pid] = path
+            if solve(i + 1, blocked | set(path)):
+                return True
+            del results[pid]
+        return False
+
+    if solve(0, blocked_base):
+        return results
+    # Could not satisfy every stranded pair jointly - keep whatever links
+    # still fit (skipping dead ends) so the bot draws something useful.
+    for pid in missing:
+        a, b = endpoints[pid]
+        own = pair_cells.get(pid, set())
+        path = _fix_bfs(a, b, (blocked_base - own) - {a, b}, k)
+        if path is None:
+            continue
+        results[pid] = path
+        blocked_base |= set(path)
+    return results
+
+
+def existing_pipe_cells(pipes, endpoints):
+    """Pipe cells on the board that are not dot cells (0 = fresh board)."""
+    return sum(1 for row in pipes for v in row if v) - sum(len(v) for v in endpoints.values())
+
+
+def plan_draw(pipes, endpoints, full_solution):
+    """Decide what to draw for the board as read off the screen.
+
+    Returns (mode, solution):
+      "done" - every pair is already linked, draw nothing;
+      "fix"  - board already has pipes: keep them and draw only the stranded
+               pairs that can still be linked through the empty cells;
+      "full" - draw the fresh full solution (fresh board, or the stranded
+               pairs are walled in and a full redraw is the only way out);
+      "none" - nothing drawable."""
+    if existing_pipe_cells(pipes, endpoints) <= 0:
+        if full_solution:
+            return ("full", full_solution)
+        fix = connect_missing_pairs(pipes, endpoints)
+        if fix:
+            return ("fix", fix)
+        return ("none", None)
+    fix = connect_missing_pairs(pipes, endpoints)
+    if fix is None:
+        if full_solution:
+            return ("full", full_solution)
+        return ("none", None)
+    if not fix:
+        return ("done", {})
+    # Would every stranded pair actually be linked by these routes? If some
+    # pair stays walled in, a full redraw is the only way out.
+    k = len(pipes)
+    all_cells = {(r, c) for r in range(k) for c in range(k)}
+    pipes2 = [row[:] for row in pipes]
+    for pid, path in fix.items():
+        for (r, c) in path:
+            pipes2[r][c] = pid
+    for pid, pts in endpoints.items():
+        own = {(r, c) for r in range(k) for c in range(k) if pipes2[r][c] == pid}
+        if _fix_bfs(pts[0], pts[1], all_cells - own, k) is None:
+            if full_solution:
+                return ("full", full_solution)
+            break
+    return ("fix", fix)
+
 class ScreenSelector:
     def __init__(self, parent, callback):
         self.parent = parent
@@ -748,6 +1046,7 @@ class BotApp(ctk.CTk):
 
         self.btn_solve = ctk.CTkButton(self, text="2. Solve Puzzle (F8)", command=self.solve_current, height=40, font=("Arial", 14, "bold"), fg_color="#2b712b")
         self.btn_solve.pack(pady=5)
+
 
         self.size_frame = ctk.CTkFrame(self, fg_color="transparent")
         self.size_frame.pack(pady=5)
@@ -937,13 +1236,27 @@ class BotApp(ctk.CTk):
                 return False
 
             solve_t0 = time.time()
-            solution = FlowSolver.solve(raw_grid, time_limit=8.0)
-            if not solution:
-                self.log("Solution not found (no solution or solver timed out).")
+            full = FlowSolver.solve(raw_grid, time_limit=8.0)
+            pipes, endpoints = read_pipe_grid(img, geom, raw_grid)
+            mode, solution = plan_draw(pipes, endpoints, full)
+            if mode == "none":
+                self.log("Solution not found (no solution or solver timed out), and no stranded "
+                         "pair can be connected through the empty cells.")
                 self.set_status("No solution", "#ff5555")
                 cv2.imwrite("debug_board.png", debug_img)
                 return False
-            self.log(f"Solved in {time.time() - solve_t0:.2f}s. Drawing lines...")
+            if mode == "done":
+                self.log("Every pair is already connected on the board - nothing to draw.")
+                self.set_status("Done", "#55ff55")
+                return True
+            if mode == "fix":
+                self.log("Board already has pipes on it - keeping them and drawing "
+                         f"only stranded pair(s) {sorted(solution)}.")
+            elif existing_pipe_cells(pipes, endpoints) > 0:
+                self.log("Some pair(s) are walled in by the pipes on the board - "
+                         "redrawing the whole board as a last resort.")
+            else:
+                self.log(f"Solved in {time.time() - solve_t0:.2f}s. Drawing lines...")
 
             cv2.imwrite("debug_board.png", draw_solution(debug_img, solution, dot_coords, geom))
 
@@ -951,54 +1264,84 @@ class BotApp(ctk.CTk):
                 windows = gw.getWindowsWithTitle('Roblox')
                 if windows:
                     windows[0].activate()
-                    time.sleep(0.2)
+                    time.sleep(0.45)
             except Exception: pass
 
-            for color_id, path in solution.items():
-                if self.panic.is_set(): break
-                start_cell, end_cell = path[0], path[-1]
-                start_x, start_y = dot_coords.get(start_cell) or cell_center(geom, *start_cell)
-                end_x, end_y = dot_coords.get(end_cell) or cell_center(geom, *end_cell)
+            def draw_pairs(draw_sol):
+                drawn = []
+                for color_id, path in draw_sol.items():
+                    if self.panic.is_set(): break
+                    start_cell, end_cell = path[0], path[-1]
+                    start_x, start_y = dot_coords.get(start_cell) or cell_center(geom, *start_cell)
+                    end_x, end_y = dot_coords.get(end_cell) or cell_center(geom, *end_cell)
 
-                start_x += x + random.randint(-2, 2)
-                start_y += y + random.randint(-2, 2)
-                end_x += x + random.randint(-2, 2)
-                end_y += y + random.randint(-2, 2)
+                    start_x += x + random.randint(-2, 2)
+                    start_y += y + random.randint(-2, 2)
+                    end_x += x + random.randint(-2, 2)
+                    end_y += y + random.randint(-2, 2)
 
-                pydirectinput.mouseUp(button='left')
-                win32api.mouse_event(win32con.MOUSEEVENTF_LEFTUP, 0, 0, 0, 0)
-                time.sleep(0.02)
-                smooth_move(start_x, start_y)
-                time.sleep(0.02)
+                    pydirectinput.mouseUp(button='left')
+                    win32api.mouse_event(win32con.MOUSEEVENTF_LEFTUP, 0, 0, 0, 0)
+                    time.sleep(0.02)
+                    smooth_move(start_x, start_y)
+                    time.sleep(0.02)
 
-                pydirectinput.mouseDown(button='left')
-                time.sleep(0.03)
-                pydirectinput.moveRel(random.randint(2, 4), random.randint(2, 4))
-                time.sleep(0.01)
+                    pydirectinput.mouseDown(button='left')
+                    time.sleep(0.03)
+                    pydirectinput.moveRel(random.randint(2, 4), random.randint(2, 4))
+                    time.sleep(0.01)
 
-                aborted = False
-                for (r, c) in path[1:-1]:
-                    if self.panic.is_set():
-                        aborted = True
-                        break
-                    target_x, target_y = cell_center(geom, r, c)
-                    smooth_drag(target_x + x, target_y + y, self.panic.is_set)
-                    time.sleep(DRAG_SETTLE)
-
-                if not aborted:
-                    if self.panic.is_set(): aborted = True
-                    else:
-                        smooth_drag(end_x, end_y, self.panic.is_set)
+                    aborted = False
+                    for (r, c) in path[1:-1]:
+                        if self.panic.is_set():
+                            aborted = True
+                            break
+                        target_x, target_y = cell_center(geom, r, c)
+                        smooth_drag(target_x + x, target_y + y, self.panic.is_set)
                         time.sleep(DRAG_SETTLE)
 
-                pydirectinput.mouseUp(button='left')
-                win32api.mouse_event(win32con.MOUSEEVENTF_LEFTUP, 0, 0, 0, 0)
-                time.sleep(0.05)
+                    if not aborted:
+                        if self.panic.is_set(): aborted = True
+                        else:
+                            smooth_drag(end_x, end_y, self.panic.is_set)
+                            time.sleep(DRAG_SETTLE)
 
-                if aborted:
-                    self.log("Drag aborted (F9) - mouse released.")
+                    pydirectinput.mouseUp(button='left')
+                    win32api.mouse_event(win32con.MOUSEEVENTF_LEFTUP, 0, 0, 0, 0)
+                    time.sleep(0.05)
+
+                    if aborted:
+                        self.log("Drag aborted (F9) - mouse released.")
+                        break
+                    self.log(f"Pair {color_id}: {route_dirs(path)}")
+                    drawn.append(color_id)
+                return drawn
+
+            draw_pairs(solution)
+
+            # Verify what actually landed on the board and redraw any pair
+            # whose drag did not register - this is what used to leave some
+            # pairs stranded with a "Done." log.
+            leftover = None
+            for check_i in range(2):
+                if self.panic.is_set(): break
+                img2 = take_screenshot(x, y, w, h)
+                raw2, dots2, dbg2, geom2 = detect_board(img2, self.grid_size)
+                if raw2 is None or len(raw2) != len(raw_grid):
+                    self.log("Check pass: board re-read failed - skipping verification.")
                     break
-                self.log(f"Pair {color_id}: {route_dirs(path)}")
+                pipes2, ends2 = read_pipe_grid(img2, geom2, raw2)
+                fix2 = connect_missing_pairs(pipes2, ends2)
+                if not fix2:
+                    leftover = None
+                    break
+                leftover = sorted(fix2)
+                self.log(f"Check pass: pair(s) {leftover} did not register - drawing them again.")
+                cv2.imwrite("debug_board.png", draw_solution(dbg2, fix2, dots2, geom2))
+                draw_pairs(fix2)
+            if leftover:
+                self.log(f"Pair(s) {leftover} are still stranded (walled in by the pipes "
+                         "on the board) - press Solve once more for a full redraw.")
 
             if self.panic.is_set(): self.set_status("Stopped (F9)", "#ff5555")
             else:
