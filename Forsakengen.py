@@ -1284,11 +1284,15 @@ class BotApp(ctk.CTk):
                     win32api.mouse_event(win32con.MOUSEEVENTF_LEFTUP, 0, 0, 0, 0)
                     time.sleep(0.02)
                     smooth_move(start_x, start_y)
-                    time.sleep(0.1)  # settle before grabbing so the press lands on the dot
-                    cx, cy = win32api.GetCursorPos()
-                    if abs(cx - start_x) > 2 or abs(cy - start_y) > 2:
-                        win32api.SetCursorPos((start_x, start_y))  # drifted during the wait: snap back
-                        time.sleep(0.02)
+                    time.sleep(0.02)
+                    # make sure the cursor is really on the dot before grabbing;
+                    # if it drifted, snap back and give it time to get there
+                    for _ in range(20):  # bounded at ~1 s so a stuck drag can't hang the bot
+                        cx, cy = win32api.GetCursorPos()
+                        if abs(cx - start_x) <= 2 and abs(cy - start_y) <= 2:
+                            break
+                        win32api.SetCursorPos((start_x, start_y))
+                        time.sleep(0.05)
 
                     pydirectinput.mouseDown(button='left')
                     time.sleep(0.03)
