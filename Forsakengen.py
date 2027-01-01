@@ -6,6 +6,7 @@ import random
 import sys
 import os
 import math
+import queue
 import threading
 from collections import deque
 import tkinter as tk
@@ -1067,9 +1068,54 @@ class BotApp(ctk.CTk):
                                     "Auto Solver watches the selected area for a new puzzle.\n\n")
         self.log_box.configure(state="disabled")
 
-        keyboard.add_hotkey('f8', lambda: self.after(0, self.solve_current))
-        keyboard.add_hotkey('f9', lambda: self.after(0, self._panic))
+        # F8/F9 used to die after a while: the hotkey callback called
+        # self.after() from the keyboard lib's background thread (tkinter is
+        # not thread-safe) and any exception there killed the lib's event
+        # loop for good, since its process() loop has no try/except around
+        # hotkey callbacks. Hotkeys now only drop the action into a queue
+        # that the main thread drains, and a watchdog revives the listener
+        # if a thread ever dies.
+        self._hotkey_actions = queue.Queue()
+        keyboard.add_hotkey('f8', lambda: self._queue_hotkey(self.solve_current))
+        keyboard.add_hotkey('f9', lambda: self._queue_hotkey(self._panic))
+        threading.Thread(target=self._hotkey_watchdog, daemon=True).start()
+        self.after(50, self._drain_hotkey_actions)
         self.load_saved()
+
+    def _queue_hotkey(self, fn):
+        try: self._hotkey_actions.put(fn)
+        except Exception: pass
+
+    def _drain_hotkey_actions(self):
+        try:
+            while True:
+                fn = self._hotkey_actions.get_nowait()
+                try: fn()
+                except Exception: pass
+        except Exception: pass
+        try: self.after(50, self._drain_hotkey_actions)
+        except Exception: pass
+
+    def _hotkey_watchdog(self):
+        while True:
+            time.sleep(3)
+            try:
+                listener = keyboard._listener
+                thread_ok = (listener.listening
+                             and getattr(listener, "listening_thread", None) is not None
+                             and listener.listening_thread.is_alive()
+                             and getattr(listener, "processing_thread", None) is not None
+                             and listener.processing_thread.is_alive())
+                if not thread_ok:
+                    # init() wipes registered hotkeys, so restart the
+                    # listener first and then re-register F8/F9 on it.
+                    listener.listening = False
+                    listener.start_if_necessary()
+                    keyboard.add_hotkey('f8', lambda: self._queue_hotkey(self.solve_current))
+                    keyboard.add_hotkey('f9', lambda: self._queue_hotkey(self._panic))
+                    self.log("Hotkey listener died - restarted, F8/F9 active again.")
+            except Exception:
+                pass
 
     def log(self, message):
         try: self.after(0, self._log_ui, message)
